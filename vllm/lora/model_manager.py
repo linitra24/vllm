@@ -371,6 +371,19 @@ class LoRAModelManager:
             raise ValueError("No free lora slots")
         index, _ = first_free_slot
         lora_model = self._registered_adapters[lora_id]
+        self._activate_lora(lora_model, index)
+        return True
+
+    def install_lora(self, lora: LoRAModel, index: int) -> None:
+        """Install a prepared adapter without removing or evicting a slot."""
+        if self.lora_index_to_id[index] not in (None, lora.id):
+            raise ValueError(f"LoRA slot {index} is already occupied")
+        if lora.id not in self._registered_adapters and len(self) >= self.capacity:
+            raise ValueError("No free LoRA slots")
+        self._activate_lora(lora, index)
+        self._registered_adapters[lora.id] = lora
+
+    def _activate_lora(self, lora_model: LoRAModel, index: int) -> None:
         logger.debug(
             "Activating LoRA. int id: %d, slot index: %d", lora_model.id, index
         )
@@ -407,9 +420,8 @@ class LoRAModelManager:
                 "This may be expected with pipeline or expert parallelism.",
                 lora_model.id,
             )
-        self._active_adapters[lora_id] = None
+        self._active_adapters[lora_model.id] = None
         self.lora_index_to_id[index] = lora_model.id
-        return True
 
     def _deactivate_adapter(self, lora_id: int):
         try:

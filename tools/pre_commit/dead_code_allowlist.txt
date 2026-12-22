@@ -338,7 +338,6 @@ vllm/utils/tensor_schema.py:unused-method:TensorSchema.print_shapes
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_func
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_kvpacked_func
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_qkvpacked_func
-vllm/v1/engine/async_llm.py:unused-attribute:AsyncLLM._client_count
 vllm/v1/engine/core.py:unused-method:EngineCore.is_inference_ready
 vllm/v1/engine/core_client.py:unused-method:AsyncMPClient.execute_dummy_batch_async
 vllm/v1/engine/core_client.py:unused-method:AsyncMPClient.save_sharded_state_async

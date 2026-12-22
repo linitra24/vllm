@@ -601,8 +601,24 @@ prevents startup.
 HTTP inference requests may only use adapters preloaded at startup. In a
 standalone Python `AsyncLLM` instance without a startup adapter list, passing a
 `LoRARequest` automatically loads the adapter on all DP ranks before inference.
-The same capacity limit applies, and adapter IDs cannot be reassigned. Unloading
-and in-place replacement are not supported.
+The same capacity limit applies, and adapter IDs cannot be reassigned.
+Unloading and `LoRARequest(load_inplace=True)` are unsupported.
+
+For synchronous rollouts, a single-client `AsyncLLM` can register or replace
+a resident adapter between batches. Implement `get_lora_tensors(request)` on
+the worker extension to return the complete PEFT tensor dictionary for that
+worker. The trainer supplies the tensors and PEFT configuration.
+
+```python
+await engine.pause_generation(mode="abort", clear_cache=True)
+await engine.update_lora(policy_request, peft_config)
+await engine.resume_generation()
+```
+
+Reuse the same request identity for each update. All workers write to the
+same slot. If a worker reports a write failure, generation stays paused.
+Supply fresh tensors on every worker and retry the same adapter. Restart
+the engine if a worker's result is unknown. External KV caches are unsupported.
 
 ### EPLB Compatibility
 

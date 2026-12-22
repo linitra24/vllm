@@ -2787,6 +2787,7 @@ class DPEngineCoreProc(EngineCoreProc):
         # START_DP_WAVE messages cannot re-wake the engines.
         self.pending_pause = False
         self.ignore_start_dp_wave = False
+        self.lora_update_pending = False
 
         from vllm.distributed.elastic_ep.elastic_state import ElasticEPScalingState
 
@@ -2860,7 +2861,24 @@ class DPEngineCoreProc(EngineCoreProc):
                     (-1, EngineCoreOutputs(start_wave=self.current_wave))
                 )
 
+    def set_lora_update_pending(  # unref: ignore[unused-method]
+        self, pending: bool
+    ) -> bool:
+        if pending and (
+            not self.ignore_start_dp_wave
+            or self.pending_pause
+            or not self.reject_new_requests
+            or not self._kv_cache_reclaimable
+            or self.model_executor.is_sleeping
+            or any(self.scheduler.get_request_counts())
+        ):
+            return False
+        self.lora_update_pending = pending
+        return True
+
     def resume_scheduler(self):
+        if self.lora_update_pending:
+            raise RuntimeError("Cannot resume with an incomplete DP LoRA update")
         if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
             raise RuntimeError(
                 "resume_scheduler called while pause is still in "

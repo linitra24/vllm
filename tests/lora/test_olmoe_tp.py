@@ -3,14 +3,17 @@
 
 
 import asyncio
+import json
 import shutil
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
 import vllm
+from vllm.config import ParallelConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.lora.request import LoRARequest
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -237,3 +240,95 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
 def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
     """LoRA must work when the other DP rank is idle or serving base requests."""
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
+
+
+class _ResidentLoRAUpdateWorkerExtension:
+    parallel_config: ParallelConfig
+
+    def set_lora_update_test_mode(self, mode: str):
+        self._lora_update_test_mode = mode
+
+    def get_lora_tensors(self, request: LoRARequest) -> dict[str, torch.Tensor]:
+        tensors = load_file(str(Path(request.lora_path) / "adapter_model.safetensors"))
+        mode = getattr(self, "_lora_update_test_mode", "real")
+        if mode == "zero":
+            tensors = {
+                name: torch.zeros_like(tensor) if ".lora_B." in name else tensor
+                for name, tensor in tensors.items()
+            }
+        if mode == "bad" and self.parallel_config.data_parallel_index == 1:
+            # The oversized B fails when copied into the fixed GPU buffer.
+            name = next(name for name in tensors if "q_proj.lora_B.weight" in name)
+            tensors[name] = torch.cat([tensors[name], tensors[name][:1]])
+        return tensors
+
+
+async def _run_olmoe_resident_lora_update(lora_path: str) -> None:
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            MODEL_PATH,
+            max_model_len=1024,
+            enable_lora=True,
+            max_loras=1,
+            max_lora_rank=8,
+            enforce_eager=True,
+            hf_overrides={"head_dtype": "float32"},
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_prefix_caching=True,
+            worker_extension_cls=f"{__name__}._ResidentLoRAUpdateWorkerExtension",
+        )
+    )
+    request = LoRARequest("policy", 123, lora_path)
+    peft_config = json.loads((Path(lora_path) / "adapter_config.json").read_text())
+
+    async def generate(tag: str):
+        final = None
+        async for output in engine.generate(
+            PROMPTS[0],
+            vllm.SamplingParams(temperature=0, max_tokens=4),
+            request_id=tag,
+            lora_request=request,
+            data_parallel_rank=0,
+        ):
+            final = output
+        assert final is not None
+        return final
+
+    try:
+        await engine.pause_generation()
+        await engine.update_lora(request, peft_config)
+        await engine.resume_generation()
+        output_x = await generate("resident-x")
+        assert (await generate("resident-x-cache")).num_cached_tokens > 0
+
+        await engine.collective_rpc("set_lora_update_test_mode", args=("zero",))
+        await engine.pause_generation()
+        await engine.update_lora(request, peft_config)
+        await engine.resume_generation()
+        output_y = await generate("resident-y")
+        assert output_y.num_cached_tokens == 0
+        assert (await generate("resident-y-cache")).num_cached_tokens > 0
+        assert output_x.outputs[0].token_ids != output_y.outputs[0].token_ids
+
+        await engine.collective_rpc("set_lora_update_test_mode", args=("bad",))
+        await engine.pause_generation()
+        with pytest.raises(RuntimeError, match="commit_lora_update on DP rank 1"):
+            await engine.update_lora(request, peft_config)
+        with pytest.raises(Exception, match="incomplete DP LoRA update"):
+            await engine.resume_generation()
+
+        await engine.collective_rpc("set_lora_update_test_mode", args=("real",))
+        await engine.update_lora(request, peft_config)
+        await engine.resume_generation()
+        assert (await generate("resident-x-retry")).outputs[0].token_ids == (
+            output_x.outputs[0].token_ids
+        )
+    finally:
+        engine.shutdown()
+
+
+@multi_gpu_test(num_gpus=2)
+def test_olmoe_resident_lora_update_dp2_ep(olmoe_lora_files):
+    """Resident LoRA updates invalidate stale KV and fail closed across DP ranks."""
+    asyncio.run(_run_olmoe_resident_lora_update(olmoe_lora_files))

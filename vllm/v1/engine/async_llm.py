@@ -41,7 +41,7 @@ from vllm.exceptions import (
 )
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
-from vllm.lora.dp_manager import create_dp_lora_manager
+from vllm.lora.dp_manager import StaticDPLoRAManager, create_dp_lora_manager
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
@@ -1391,6 +1391,22 @@ class AsyncLLM(EngineClient):
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
         return await self._dp_lora_manager.add_lora(lora_request)
+
+    async def update_lora(
+        self, lora_request: LoRARequest, peft_config: dict[str, Any]
+    ) -> None:
+        """Install a resident DP LoRA after `pause_generation(mode="abort")`.
+
+        The worker extension's `get_lora_tensors(request)` must return the
+        complete local PEFT tensor dictionary. Resume generation explicitly
+        after success. A partial write requires retrying the same adapter.
+        """
+        manager = self._dp_lora_manager
+        if not isinstance(manager, StaticDPLoRAManager) or self._client_count != 1:
+            raise ValueError("LoRA updates require static DP with a single client")
+        if self.vllm_config.kv_transfer_config is not None:
+            raise ValueError("DP LoRA updates do not support external KV caches")
+        await manager.update_lora(lora_request, peft_config)
 
     async def remove_lora(self, lora_id: int) -> bool:
         """Remove an already loaded LoRA adapter."""

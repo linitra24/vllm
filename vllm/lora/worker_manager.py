@@ -10,6 +10,7 @@ from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
     LoRAModelManager,
@@ -70,6 +71,10 @@ class WorkerLoRAManager:
         self.device = device
         # Lazily initialized by create_lora_manager.
         self._adapter_manager: LoRAModelManager
+        self._prepared_lora: LoRAModel | None = None
+        self._static_dp = (
+            resolve_dp_lora_mode(lora_config, vllm_config.parallel_config) == "static"
+        )
 
     @contextmanager
     def dummy_lora_cache(self):
@@ -205,6 +210,28 @@ class WorkerLoRAManager:
 
         return lora
 
+    def prepare_lora_update(self, request: _TensorLoRARequest) -> int:
+        manager = self._adapter_manager
+        slots = manager.lora_index_to_id
+        adapter_id = request.lora_int_id
+        slot = slots.index(adapter_id if adapter_id in slots else None)
+        with gpu_sync_allowed():
+            lora = self._load_adapter(request)
+            manager._create_merged_loras_inplace(lora)
+            self._prepared_lora = lora
+        return slot
+
+    def abort_lora_update(self) -> None:
+        self._prepared_lora = None
+
+    def commit_lora_update(self, adapter_id: int, slot: int) -> None:
+        lora, self._prepared_lora = self._prepared_lora, None
+        if lora is None or lora.id != adapter_id:
+            raise ValueError(f"No prepared LoRA for adapter {adapter_id}")
+        with gpu_sync_allowed():
+            self._adapter_manager.install_lora(lora, slot)
+            torch.accelerator.synchronize()
+
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
         if lora_request.lora_int_id in self.list_adapters():
             return False
@@ -265,6 +292,8 @@ class WorkerLoRAManager:
         return loaded
 
     def remove_adapter(self, adapter_id: int) -> bool:
+        if self._static_dp:
+            raise ValueError("Cannot remove resident DP LoRAs")
         return self._adapter_manager.remove_adapter(adapter_id)
 
     def remove_all_adapters(self):
@@ -329,6 +358,11 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                 lora_request.lora_int_id not in self.list_adapters()
                 or lora_request.load_inplace
             ):
+                if self._static_dp and (
+                    lora_request.load_inplace
+                    or len(self._adapter_manager) >= self._adapter_manager.capacity
+                ):
+                    raise ValueError("Cannot replace or evict resident DP LoRAs")
                 # Load the new adapter first to ensure it is actually valid, before
                 # evicting any existing adapters.
                 # This may cause the # of loaded lora adapters to very temporarily
