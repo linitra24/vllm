@@ -67,7 +67,6 @@ from vllm.distributed.weight_transfer import (
     WeightTransferEngineFactory,
 )
 from vllm.logger import init_logger
-from vllm.lora.dp_manager import LoRAPrepareResult
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
@@ -1769,24 +1768,11 @@ class Worker(WorkerBase):
             return repr(e)
         return None
 
-    def prepare_lora_update(  # unref: ignore[unused-method]
+    def reload_resident_lora(
         self, request: LoRARequest
-    ) -> LoRAPrepareResult:
+    ) -> tuple[int | None, str | None]:
         request = msgspec.convert(request, type=LoRARequest)
-        return self.model_runner.lora_manager.prepare_lora_update(request)
-
-    def abort_lora_update(self) -> bool:  # unref: ignore[unused-method]
-        self.model_runner.lora_manager.abort_lora_update()
-        return True
-
-    def commit_lora_update(  # unref: ignore[unused-method]
-        self, adapter_id: int, slot: int
-    ) -> int | str:
-        try:
-            self.model_runner.lora_manager.commit_lora_update(adapter_id, slot)
-            return slot
-        except Exception as exc:
-            return repr(exc)
+        return self.model_runner.lora_manager.reload_resident_lora(request)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_runner.add_lora(lora_request)

@@ -3,9 +3,7 @@
 
 import asyncio
 from copy import copy
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
-
-import msgspec
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
 from vllm.config import LoRAConfig, ParallelConfig, VllmConfig
@@ -14,12 +12,6 @@ from vllm.lora.request import LoRARequest
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core_client import AsyncMPClient
-
-
-class LoRAPrepareResult(NamedTuple):
-    target: tuple[int, str, str, bool]
-    slot: int | None
-    error: str | None
 
 
 def resolve_dp_lora_mode(
@@ -80,6 +72,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         self._adapters: dict[int, tuple[str, str, bool]] = {}
         self._load_failed = False
         self._lock = asyncio.Lock()
+        self._reload_task: asyncio.Task[None] | None = None
 
     @staticmethod
     def _identity(request: LoRARequest) -> tuple[str, str, bool]:
@@ -89,7 +82,12 @@ class StaticDPLoRAManager(DPLoRAManager):
         if request.load_inplace:
             if type(request) is not LoRARequest:
                 raise VLLMValidationError("DP reload requires a plain LoRARequest")
-            await asyncio.shield(self._reload(copy(request)))
+            # Queued callers can cancel. Once started, the task owns the lock.
+            request = copy(request)
+            await self._lock.acquire()
+            self._reload_task = asyncio.create_task(self._reload(request))
+            self._reload_task.add_done_callback(self._reload_done)
+            await asyncio.shield(self._reload_task)
         else:
             await self.ensure_loaded(request)
         return True
@@ -175,125 +173,82 @@ class StaticDPLoRAManager(DPLoRAManager):
         if self._client.get_engine_ranks() != list(range(size)):
             raise VLLMValidationError(f"LoRA {adapter_id} reload requires all DP ranks")
 
+    def _reload_done(self, task: asyncio.Task[None]) -> None:
+        self._reload_task = None
+        self._lock.release()
+        if not task.cancelled():
+            task.exception()  # Observe failures even if the caller was cancelled.
+
     async def _reload(self, request: LoRARequest) -> None:
-        async with self._lock:
-            self._check_reload(request)
-            adapter_id = request.lora_int_id
-            retry = self._pending_reload is not None
-            self._pending_reload = adapter_id
+        self._check_reload(request)
+        adapter_id = request.lora_int_id
+        retry = self._pending_reload is not None
+        self._pending_reload = adapter_id
+        try:
             ready = await self._set_pending(True)
-            if not all(ready):
+            if all(ready):
+                results = await self._client.call_utility_all_async(
+                    "collective_rpc", "reload_resident_lora", None, (request,)
+                )
+                error = self._check_reload_results(results)
+                if error is None:
+                    self._adapters[adapter_id] = self._identity(request)
+                    await self._set_pending(False)
+                    self._pending_reload = None
+                    return
+                failure = RuntimeError(f"LoRA {adapter_id} reload failed: {error}")
+            else:
                 if not retry:
                     await self._set_pending(False)
-                self._load_failed = False
-                raise VLLMValidationError(
+                    self._pending_reload = None
+                failure = VLLMValidationError(
                     f"LoRA {adapter_id} blocked by DP rank {ready.index(False)}. "
                     "Call pause_generation(mode='abort', clear_cache=True) first."
                 )
-
-            slot, error = await self._prepare(request)
-            if error:
-                if not retry:
-                    await self._set_pending(False)
-            else:
-                error = await self._commit(adapter_id, slot)
-            self._load_failed = False
-            if error:
-                raise RuntimeError(error)
-
-            self._adapters[adapter_id] = self._identity(request)
-            await self._set_pending(False)
+        except (Exception, asyncio.CancelledError) as exc:
+            self._load_failed = True
+            raise RuntimeError(
+                f"LoRA {adapter_id} reload: {exc}. Restart the engine."
+            ) from exc
+        raise failure
 
     async def _set_pending(self, pending: bool) -> list[bool]:
-        # An interrupted broadcast leaves the ranks in an unknown state.
-        self._load_failed = True
-        failure = f"LoRA {self._pending_reload} pause guard failed. Restart the engine."
-        try:
-            results = await self._client.call_utility_all_async(
-                "set_lora_update_pending", pending
-            )
-        except Exception as exc:
-            raise RuntimeError(failure) from exc
-        size = self._client.vllm_config.parallel_config.data_parallel_size
+        results = await self._client.call_utility_all_async(
+            "set_lora_update_pending", pending
+        )
         if (
-            len(results) != size
+            len(results) != self._client.vllm_config.parallel_config.data_parallel_size
             or any(type(ok) is not bool for ok in results)
             or (not pending and not all(results))
         ):
-            raise RuntimeError(failure)
-        if not pending:
-            self._pending_reload = None
-            self._load_failed = False
+            raise RuntimeError(f"Invalid pause guard replies: {results}")
         return results
 
-    async def _prepare(self, request: LoRARequest) -> tuple[int, str | None]:
-        target = (request.lora_int_id, *self._identity(request))
+    def _check_reload_results(self, results: list[Any]) -> str | None:
+        parallel = self._client.vllm_config.parallel_config
+        if len(results) != parallel.data_parallel_size:
+            raise RuntimeError("Missing DP ranks")
         slot = None
-        error = None
-        prepared = False
-        try:
-            results = await self._workers("prepare_lora_update", request)
-            for worker, result in results:
-                try:
-                    reply = msgspec.convert(result, type=LoRAPrepareResult)
-                except msgspec.ValidationError as exc:
-                    raise RuntimeError(
-                        f"{worker}: invalid prepare reply. Restart the engine."
-                    ) from exc
-                index = reply.slot
+        errors = []
+        for dp_rank, workers in enumerate(results):
+            if not workers or len(workers) != parallel.world_size:
+                raise RuntimeError(f"Missing workers on DP rank {dp_rank}")
+            for rank, reply in enumerate(workers):
+                where = f"DP rank {dp_rank}, worker {rank}"
+                if not isinstance(reply, (list, tuple)) or len(reply) != 2:
+                    raise RuntimeError(f"{where}: invalid reply {reply!r}")
+                index, error = reply
                 if (
-                    reply.target != target
-                    or index is None
+                    type(index) is not int
                     or not 0 <= index < self._capacity
                     or (slot is not None and slot != index)
+                    or (error is not None and not isinstance(error, str))
                 ):
-                    raise RuntimeError(
-                        f"{worker}, slot {index}: inconsistent resident LoRA "
-                        f"{reply.target} ({reply.error}). Restart the engine."
-                    )
+                    raise RuntimeError(f"{where}: invalid slot or error {reply!r}")
                 slot = index
-                if reply.error:
-                    error = f"{worker}, slot {slot}: {reply.error}"
-            assert slot is not None
-            prepared = error is None
-            return slot, error
-        finally:
-            if not prepared:
-                for worker, ok in await self._workers("abort_lora_update"):
-                    if ok is not True:
-                        raise RuntimeError(f"{worker} failed. Restart the engine.")
-
-    async def _commit(self, adapter_id: int, slot: int) -> str | None:
-        results = await self._workers("commit_lora_update", adapter_id, slot)
-        errors = []
-        for worker, result in results:
-            if isinstance(result, str):
-                errors.append(f"{worker}, slot {slot}: {result}")
-            elif type(result) is not int or result != slot:
-                raise RuntimeError(
-                    f"{worker}, slot {slot}: bad reply {result}. Restart the engine."
-                )
+                if error is not None:
+                    errors.append(f"{where}, slot {slot}: {error}")
         return ", ".join(errors) or None
-
-    async def _workers(self, method: str, *args: Any) -> list[tuple[str, Any]]:
-        parallel = self._client.vllm_config.parallel_config
-        operation = f"LoRA {self._pending_reload} {method}"
-        try:
-            results = await self._client.call_utility_all_async(
-                "collective_rpc", method, None, args
-            )
-        except Exception as exc:
-            raise RuntimeError(f"{operation}: {exc}. Restart the engine.") from exc
-        if len(results) != parallel.data_parallel_size:
-            raise RuntimeError(f"{operation}: missing DP ranks. Restart the engine.")
-        replies = []
-        for dp_rank, workers in enumerate(results):
-            where = f"{operation} on DP rank {dp_rank}"
-            if not workers or len(workers) != parallel.world_size:
-                raise RuntimeError(f"{where}: missing workers. Restart the engine.")
-            for rank, result in enumerate(workers):
-                replies.append((f"{where}, worker {rank}", result))
-        return replies
 
 
 def create_dp_lora_manager(

@@ -376,13 +376,18 @@ class LoRAModelManager:
         self.lora_index_to_id[index] = lora_id
         return True
 
-    def commit_lora_update(self, lora: LoRAModel, index: int) -> None:
-        """Overwrite a resident adapter without changing its slot or pins."""
+    def resident_slot(self, lora_id: int) -> int | None:
         if (
-            self.lora_index_to_id[index] != lora.id
-            or lora.id not in self._registered_adapters
-            or lora.id not in self._active_adapters
+            lora_id not in self._registered_adapters
+            or lora_id not in self._active_adapters
+            or self.lora_index_to_id.count(lora_id) != 1
         ):
+            return None
+        return self.lora_index_to_id.index(lora_id)
+
+    def replace_resident_lora(self, lora: LoRAModel, index: int) -> None:
+        """Overwrite a resident adapter without changing its slot or pins."""
+        if self.resident_slot(lora.id) != index:
             raise ValueError(f"LoRA {lora.id} is no longer resident in slot {index}")
         self._write_lora(lora, index)
         self._registered_adapters[lora.id] = lora

@@ -10,7 +10,6 @@ from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
-from vllm.lora.dp_manager import LoRAPrepareResult
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
     LoRAModelManager,
@@ -71,7 +70,6 @@ class WorkerLoRAManager:
         self.device = device
         # Lazily initialized by create_lora_manager.
         self._adapter_manager: LoRAModelManager
-        self._prepared_lora: LoRAModel | None = None
 
     @contextmanager
     def dummy_lora_cache(self):
@@ -207,42 +205,33 @@ class WorkerLoRAManager:
 
         return lora
 
-    def prepare_lora_update(self, request: LoRARequest) -> LoRAPrepareResult:
+    def reload_resident_lora(
+        self, request: LoRARequest
+    ) -> tuple[int | None, str | None]:
         manager = self._adapter_manager
-        slots = manager.lora_index_to_id
         adapter_id = request.lora_int_id
-        target = (
-            adapter_id,
-            request.lora_name,
-            request.lora_path,
-            request.is_3d_lora_weight,
-        )
-        self._prepared_lora = None
-        if slots.count(adapter_id) != 1:
-            return LoRAPrepareResult(
-                target, None, f"Expected one resident slot in {slots}"
-            )
-        slot = slots.index(adapter_id)
-        try:
-            with gpu_sync_allowed():
-                lora = self._load_adapter(request)
-                manager._create_merged_loras_inplace(lora)
-                self._prepared_lora = lora
-        except Exception as exc:
-            # A load failure is recoverable only if all workers agree on the slot.
-            return LoRAPrepareResult(target, slot, repr(exc))
-        return LoRAPrepareResult(target, slot, None)
+        slot = manager.resident_slot(adapter_id)
+        if slot is None:
+            return None, f"Expected one active slot for LoRA {adapter_id}"
 
-    def abort_lora_update(self) -> None:
-        self._prepared_lora = None
-
-    def commit_lora_update(self, adapter_id: int, slot: int) -> None:
-        lora, self._prepared_lora = self._prepared_lora, None
-        if lora is None or lora.id != adapter_id:
-            raise ValueError(f"No prepared LoRA for adapter {adapter_id}")
+        error = None
         with gpu_sync_allowed():
-            self._adapter_manager.commit_lora_update(lora, slot)
-            torch.accelerator.synchronize()
+            try:
+                lora = self._load_adapter(request)
+                if lora.id != adapter_id:
+                    return None, f"Loaded LoRA {lora.id} instead of {adapter_id}"
+                manager._create_merged_loras_inplace(lora)
+                manager.replace_resident_lora(lora, slot)
+            except Exception as exc:
+                error = repr(exc)
+                if manager.resident_slot(adapter_id) != slot:
+                    return None, error
+            # A failed copy may have queued writes. A failed sync requires restart.
+            try:
+                torch.accelerator.synchronize()
+            except Exception as exc:
+                return None, repr(exc)
+        return slot, error
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
         if lora_request.lora_int_id in self.list_adapters():

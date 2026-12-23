@@ -1346,6 +1346,7 @@ class AsyncLLM(EngineClient):
     async def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
+        self._dp_lora_manager.check_no_pending_update()
         if level >= 1:
             await self.renderer.clear_mm_cache_async()
         await self.engine_core.sleep_async(level, mode, reset_connector)
@@ -1354,6 +1355,7 @@ class AsyncLLM(EngineClient):
             self.logger_manager.record_sleep_state(1, level)
 
     async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
+        self._dp_lora_manager.check_no_pending_update()
         await self.renderer.clear_mm_cache_async()
         await self.engine_core.release_kv_cache_memory_async(reset_connector)
 

@@ -627,11 +627,14 @@ It rereads the checkpoint even when the path is unchanged. Keep the ID, name
 and weight format fixed. A successful reload replaces the registered path,
 so requests using a previous path are rejected.
 
-If preparation fails and all workers confirm cleanup and consistent slots,
-you can resume with the old weights. After a partial write, retry the same
-adapter with a complete checkpoint before resuming. Restart the engine if
-slots disagree or a worker's result is unknown. Never resume unconditionally
-in a `finally` block or mix a reload with direct worker updates.
+Publish the complete checkpoint on every worker before reloading. Keep it
+unchanged until the reload finishes, even if the caller is cancelled.
+Each worker writes its slot as soon as it loads the weights. If one worker
+fails, even while reading a file, others may already have updated their slots.
+Retry the same adapter with a complete checkpoint on all workers before
+resuming. Restart the engine if slots disagree or a worker's result is unknown.
+Never resume unconditionally in a `finally` block or mix a reload with
+direct worker updates.
 
 ### EPLB Compatibility
 

@@ -141,6 +141,8 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
+    lora_update_pending = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1140,6 +1142,8 @@ class EngineCore:
                 `LLM.sleep`.
 
         """
+        if self.lora_update_pending:
+            raise RuntimeError("Cannot sleep with an incomplete DP LoRA update")
         if self._checkpoint_state != CheckpointState.RUNNING:
             raise RuntimeError(
                 f"Cannot sleep while the checkpoint state is {self._checkpoint_state}"
@@ -1209,6 +1213,8 @@ class EngineCore:
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
         """
+        if self.lora_update_pending:
+            raise RuntimeError("Cannot release KV with an incomplete DP LoRA update")
         if not (
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()
@@ -2787,7 +2793,6 @@ class DPEngineCoreProc(EngineCoreProc):
         # START_DP_WAVE messages cannot re-wake the engines.
         self.pending_pause = False
         self.ignore_start_dp_wave = False
-        self.lora_update_pending = False
 
         from vllm.distributed.elastic_ep.elastic_state import ElasticEPScalingState
 
