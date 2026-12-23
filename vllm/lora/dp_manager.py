@@ -89,13 +89,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         if request.load_inplace:
             if type(request) is not LoRARequest:
                 raise VLLMValidationError("DP reload requires a plain LoRARequest")
-            reload_task = asyncio.create_task(self._reload(copy(request)))
-            try:
-                await asyncio.shield(reload_task)
-            except asyncio.CancelledError:
-                # The caller must not see cancellation while workers are writing.
-                await asyncio.shield(reload_task)
-                raise
+            await asyncio.shield(self._reload(copy(request)))
         else:
             await self.ensure_loaded(request)
         return True
