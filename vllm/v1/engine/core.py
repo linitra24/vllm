@@ -2861,14 +2861,14 @@ class DPEngineCoreProc(EngineCoreProc):
                     (-1, EngineCoreOutputs(start_wave=self.current_wave))
                 )
 
-    def set_lora_update_pending(  # unref: ignore[unused-method]
-        self, pending: bool
-    ) -> bool:
+    def set_lora_update_pending(self, pending: bool) -> bool:
         if pending and (
             not self.ignore_start_dp_wave
             or self.pending_pause
+            or self.engines_running
             or not self.reject_new_requests
             or not self._kv_cache_reclaimable
+            or not self._checkpoint_state.is_restored
             or self.model_executor.is_sleeping
             or any(self.scheduler.get_request_counts())
         ):

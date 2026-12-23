@@ -1088,6 +1088,7 @@ class AsyncLLM(EngineClient):
 
     async def resume_generation(self) -> None:
         """Resume generation after `pause_generation`."""
+        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.resume_scheduler_async()
 
     async def is_paused(self) -> bool:
@@ -1360,6 +1361,7 @@ class AsyncLLM(EngineClient):
             self.logger_manager.record_sleep_state(1, 0)
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
+        self._dp_lora_manager.check_no_pending_update()
         fully_awake = await self.engine_core.wake_up_async(tags)
 
         if self.logger_manager is not None and fully_awake:
@@ -1389,24 +1391,14 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.compute_weight_checksums_async()
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
-        """Load a new LoRA adapter into the engine for future requests."""
-        return await self._dp_lora_manager.add_lora(lora_request)
-
-    async def update_lora(
-        self, lora_request: LoRARequest, peft_config: dict[str, Any]
-    ) -> None:
-        """Install a resident DP LoRA after `pause_generation(mode="abort")`.
-
-        The worker extension's `get_lora_tensors(request)` must return the
-        complete local PEFT tensor dictionary. Resume generation explicitly
-        after success. A partial write requires retrying the same adapter.
-        """
+        """Load an adapter or reload a resident DP adapter between rollouts."""
         manager = self._dp_lora_manager
-        if not isinstance(manager, StaticDPLoRAManager) or self._client_count != 1:
-            raise ValueError("LoRA updates require static DP with a single client")
-        if self.vllm_config.kv_transfer_config is not None:
-            raise ValueError("DP LoRA updates do not support external KV caches")
-        await manager.update_lora(lora_request, peft_config)
+        if lora_request.load_inplace and isinstance(manager, StaticDPLoRAManager):
+            if self._client_count != 1:
+                raise ValueError("DP LoRA reload requires a single client")
+            if self.vllm_config.kv_transfer_config is not None:
+                raise ValueError("DP LoRA reload does not support external KV caches")
+        return await manager.add_lora(lora_request)
 
     async def remove_lora(self, lora_id: int) -> bool:
         """Remove an already loaded LoRA adapter."""

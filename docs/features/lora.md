@@ -602,23 +602,36 @@ HTTP inference requests may only use adapters preloaded at startup. In a
 standalone Python `AsyncLLM` instance without a startup adapter list, passing a
 `LoRARequest` automatically loads the adapter on all DP ranks before inference.
 The same capacity limit applies, and adapter IDs cannot be reassigned.
-Unloading and `LoRARequest(load_inplace=True)` are unsupported.
+Unloading is unsupported.
 
-For synchronous rollouts, a single-client `AsyncLLM` can register or replace
-a resident adapter between batches. Implement `get_lora_tensors(request)` on
-the worker extension to return the complete PEFT tensor dictionary for that
-worker. The trainer supplies the tensors and PEFT configuration.
+For synchronous rollouts, a single-client Python `AsyncLLM` can reload an
+already registered adapter between batches. Make the checkpoint accessible to
+all workers. Stop submitting requests and finish or cancel pending submissions
+before pausing. External KV caches are unsupported.
 
 ```python
+old = LoRARequest("policy", 123, "/checkpoints/step-10")
+await engine.add_lora(old)
+
 await engine.pause_generation(mode="abort", clear_cache=True)
-await engine.update_lora(policy_request, peft_config)
+reload_request = LoRARequest("policy", 123, "/checkpoints/step-11", load_inplace=True)
+if not await engine.add_lora(reload_request):
+    raise RuntimeError("LoRA reload failed")
 await engine.resume_generation()
+
+current = LoRARequest("policy", 123, "/checkpoints/step-11")
 ```
 
-Reuse the same request identity for each update. All workers write to the
-same slot. If a worker reports a write failure, generation stays paused.
-Supply fresh tensors on every worker and retry the same adapter. Restart
-the engine if a worker's result is unknown. External KV caches are unsupported.
+Use `current` for generation. Only `add_lora` accepts `load_inplace=True`.
+It rereads the checkpoint even when the path is unchanged. Keep the ID, name
+and weight format fixed. A successful reload replaces the registered path,
+so requests using a previous path are rejected.
+
+If preparation fails and all workers confirm cleanup and consistent slots,
+you can resume with the old weights. After a partial write, retry the same
+adapter with a complete checkpoint before resuming. Restart the engine if
+slots disagree or a worker's result is unknown. Never resume unconditionally
+in a `finally` block or mix a reload with direct worker updates.
 
 ### EPLB Compatibility
 

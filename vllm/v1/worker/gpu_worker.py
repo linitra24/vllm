@@ -67,7 +67,8 @@ from vllm.distributed.weight_transfer import (
     WeightTransferEngineFactory,
 )
 from vllm.logger import init_logger
-from vllm.lora.request import LoRARequest, _TensorLoRARequest
+from vllm.lora.dp_manager import LoRAPrepareResult
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
     share_source_lm_heads,
@@ -1769,26 +1770,14 @@ class Worker(WorkerBase):
         return None
 
     def prepare_lora_update(  # unref: ignore[unused-method]
-        self, request: LoRARequest, peft_config: dict[str, Any]
-    ) -> int | str:
-        """Collect worker-local tensors without sending them through EngineCore."""
-        try:
-            request = msgspec.convert(request, type=LoRARequest)
-            get_tensors = getattr(self, "get_lora_tensors", None)
-            if get_tensors is None:
-                raise ValueError("Worker extension must implement get_lora_tensors")
-            local_request = _TensorLoRARequest(
-                **msgspec.structs.asdict(request),
-                _peft_config=peft_config,
-                _lora_tensors=get_tensors(request),
-            )
-            return self.model_runner.lora_manager.prepare_lora_update(local_request)
-        except Exception as exc:
-            # Keep the other workers' replies readable on a per-rank failure.
-            return repr(exc)
+        self, request: LoRARequest
+    ) -> LoRAPrepareResult:
+        request = msgspec.convert(request, type=LoRARequest)
+        return self.model_runner.lora_manager.prepare_lora_update(request)
 
-    def abort_lora_update(self) -> None:  # unref: ignore[unused-method]
+    def abort_lora_update(self) -> bool:  # unref: ignore[unused-method]
         self.model_runner.lora_manager.abort_lora_update()
+        return True
 
     def commit_lora_update(  # unref: ignore[unused-method]
         self, adapter_id: int, slot: int

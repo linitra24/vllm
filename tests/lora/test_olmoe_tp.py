@@ -3,20 +3,23 @@
 
 
 import asyncio
-import json
+import os
 import shutil
 from collections.abc import Sequence
+from itertools import count
 from pathlib import Path
+from typing import cast
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
 import vllm
-from vllm.config import ParallelConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.worker.gpu_worker import Worker
 
 from ..utils import multi_gpu_test
 
@@ -243,33 +246,45 @@ def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
 
 
 class _ResidentLoRAUpdateWorkerExtension:
-    parallel_config: ParallelConfig
+    def resident_slots(self):
+        manager = cast(Worker, self).model_runner.lora_manager
+        adapters = manager._adapter_manager
+        assert 123 in adapters._registered_adapters.pinned_items
+        assert 123 in adapters._active_adapters.pinned_items
+        return adapters.lora_index_to_id
 
-    def set_lora_update_test_mode(self, mode: str):
-        self._lora_update_test_mode = mode
+    def use_rank_local_checkpoints(self, root: str):
+        # Resolve the same relative checkpoint path differently on each worker.
+        rank = cast(Worker, self).parallel_config.data_parallel_index
+        os.chdir(Path(root) / str(rank))
 
-    def get_lora_tensors(self, request: LoRARequest) -> dict[str, torch.Tensor]:
-        tensors = load_file(str(Path(request.lora_path) / "adapter_model.safetensors"))
-        mode = getattr(self, "_lora_update_test_mode", "real")
-        if mode == "zero":
-            tensors = {
-                name: torch.zeros_like(tensor) if ".lora_B." in name else tensor
-                for name, tensor in tensors.items()
-            }
-        if mode == "bad" and self.parallel_config.data_parallel_index == 1:
-            # The oversized B fails when copied into the fixed GPU buffer.
-            name = next(name for name in tensors if "q_proj.lora_B.weight" in name)
-            tensors[name] = torch.cat([tensors[name], tensors[name][:1]])
-        return tensors
+    def drop_policy_on_rank_one(self):
+        worker = cast(Worker, self)
+        if worker.parallel_config.data_parallel_index == 1:
+            worker.remove_lora(123)
 
 
-async def _run_olmoe_resident_lora_update(lora_path: str) -> None:
+async def _run_olmoe_resident_lora_update(lora_path: str, tmp_path: Path) -> None:
+    # Keep a nonzero reference adapter resident while the policy changes.
+    checkpoint = Path(lora_path)
+    zero_dir = tmp_path / "zero"
+    zero_dir.mkdir()
+    config = "adapter_config.json"
+    filename = "adapter_model.safetensors"
+    shutil.copyfile(checkpoint / config, zero_dir / config)
+    weights = load_file(str(checkpoint / filename))
+    zero = {
+        k: torch.zeros_like(t) if ".lora_B." in k else t for k, t in weights.items()
+    }
+    save_file(zero, str(zero_dir / filename))
+    policy_dir = shutil.copytree(zero_dir, tmp_path / "policy")
+
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             MODEL_PATH,
             max_model_len=1024,
             enable_lora=True,
-            max_loras=1,
+            max_loras=2,
             max_lora_rank=8,
             enforce_eager=True,
             hf_overrides={"head_dtype": "float32"},
@@ -279,56 +294,133 @@ async def _run_olmoe_resident_lora_update(lora_path: str) -> None:
             worker_extension_cls=f"{__name__}._ResidentLoRAUpdateWorkerExtension",
         )
     )
-    request = LoRARequest("policy", 123, lora_path)
-    peft_config = json.loads((Path(lora_path) / "adapter_config.json").read_text())
+    policy = LoRARequest("policy", 123, str(policy_dir))
+    reference = LoRARequest("reference", 124, lora_path)
+    request_ids = count()
 
-    async def generate(tag: str):
+    async def generate(request: LoRARequest, rank: int):
         final = None
         async for output in engine.generate(
             PROMPTS[0],
             vllm.SamplingParams(temperature=0, max_tokens=4),
-            request_id=tag,
+            request_id=str(next(request_ids)),
             lora_request=request,
-            data_parallel_rank=0,
+            data_parallel_rank=rank,
         ):
             final = output
         assert final is not None
-        return final
+        return final.outputs[0].token_ids, final.num_cached_tokens
+
+    async def slots():
+        return await engine.engine_core.call_utility_all_async(
+            "collective_rpc", "resident_slots"
+        )
+
+    def reload(path):
+        return LoRARequest("policy", 123, str(path), load_inplace=True)
 
     try:
-        await engine.pause_generation()
-        await engine.update_lora(request, peft_config)
-        await engine.resume_generation()
-        output_x = await generate("resident-x")
-        assert (await generate("resident-x-cache")).num_cached_tokens > 0
+        assert await engine.add_lora(policy)
+        assert await engine.add_lora(reference)
+        assert await engine.pin_lora(123)
+        assert await slots() == [[[123, 124]], [[123, 124]]]
+        original, _ = await generate(policy, 0)
+        baseline, _ = await generate(reference, 1)
+        assert original != baseline
+        with pytest.raises(VLLMValidationError, match="slots are full"):
+            await engine.add_lora(LoRARequest("extra", 125, lora_path))
+        with pytest.raises(VLLMValidationError, match="cannot be unloaded"):
+            await engine.remove_lora(123)
+        with pytest.raises(VLLMValidationError, match="Register LoRA"):
+            await engine.add_lora(LoRARequest("new", 125, lora_path, load_inplace=True))
+        for name, is_3d in (("new", False), ("policy", True)):
+            with pytest.raises(VLLMValidationError, match="name or format"):
+                await engine.add_lora(
+                    LoRARequest(
+                        name, 123, lora_path, load_inplace=True, is_3d_lora_weight=is_3d
+                    )
+                )
 
-        await engine.collective_rpc("set_lora_update_test_mode", args=("zero",))
-        await engine.pause_generation()
-        await engine.update_lora(request, peft_config)
-        await engine.resume_generation()
-        output_y = await generate("resident-y")
-        assert output_y.num_cached_tokens == 0
-        assert (await generate("resident-y-cache")).num_cached_tokens > 0
-        assert output_x.outputs[0].token_ids != output_y.outputs[0].token_ids
-
-        await engine.collective_rpc("set_lora_update_test_mode", args=("bad",))
-        await engine.pause_generation()
-        with pytest.raises(RuntimeError, match="commit_lora_update on DP rank 1"):
-            await engine.update_lora(request, peft_config)
-        with pytest.raises(Exception, match="incomplete DP LoRA update"):
+        with pytest.raises(VLLMValidationError, match="load_inplace"):
+            await generate(reload(policy_dir), 0)
+        with pytest.raises(VLLMValidationError, match="pause_generation"):
+            await engine.add_lora(reload(policy_dir))
+        for options in ({"mode": "keep"}, {"clear_cache": False}):
+            await engine.pause_generation(**options)
+            with pytest.raises(VLLMValidationError, match="pause_generation"):
+                await engine.add_lora(reload(policy_dir))
             await engine.resume_generation()
 
-        await engine.collective_rpc("set_lora_update_test_mode", args=("real",))
-        await engine.update_lora(request, peft_config)
+        assert (await generate(policy, 0))[0] == original
+        assert (await generate(policy, 0))[1] > 0
+        await engine.pause_generation()
+        shutil.copyfile(checkpoint / filename, policy_dir / filename)
+        assert await engine.add_lora(reload(policy_dir))
         await engine.resume_generation()
-        assert (await generate("resident-x-retry")).outputs[0].token_ids == (
-            output_x.outputs[0].token_ids
-        )
+        for rank in range(2):
+            assert await generate(policy, rank) == (baseline, 0)
+            assert (await generate(policy, rank))[1] > 0
+            assert (await generate(reference, rank))[0] == baseline
+
+        # Only rank 1 sees an incomplete checkpoint, then an oversized Q
+        # projection that fails during the copy to its fixed GPU buffer.
+        for rank in range(2):
+            (tmp_path / str(rank)).mkdir()
+        (tmp_path / "0/policy").symlink_to(zero_dir)
+        broken = tmp_path / "1/policy"
+        broken.mkdir()
+        await engine.collective_rpc("use_rank_local_checkpoints", args=(str(tmp_path),))
+        await engine.pause_generation()
+        with pytest.raises(RuntimeError, match="prepare_lora_update on DP rank 1"):
+            await engine.add_lora(reload("policy"))
+        await engine.resume_generation()
+        assert (await generate(policy, 0))[0] == baseline
+
+        shutil.copyfile(checkpoint / config, broken / config)
+        name = next(k for k in zero if "q_proj.lora_B.weight" in k)
+        zero[name] = torch.cat([zero[name], zero[name][:1]])
+        save_file(zero, str(broken / filename))
+        await engine.pause_generation()
+        with pytest.raises(RuntimeError, match="commit_lora_update on DP rank 1"):
+            await engine.add_lora(reload("policy"))
+        with pytest.raises(RuntimeError, match="Incomplete DP LoRA update"):
+            await engine.resume_generation()
+        # Utility RPCs wrap remote exceptions in a generic Exception.
+        with pytest.raises(Exception, match="Cannot resume with an incomplete"):
+            await engine.engine_core.resume_scheduler_async()
+        with pytest.raises(VLLMValidationError, match="Retry LoRA 123"):
+            await engine.add_lora(
+                LoRARequest("reference", 124, lora_path, load_inplace=True)
+            )
+        (broken / config).unlink()
+        with pytest.raises(RuntimeError, match="prepare_lora_update on DP rank 1"):
+            await engine.add_lora(reload("policy"))
+        with pytest.raises(RuntimeError, match="Incomplete DP LoRA update"):
+            await engine.wake_up(["scheduling"])
+
+        assert await engine.add_lora(reload(zero_dir))
+        await engine.resume_generation()
+        current = LoRARequest("policy", 123, str(zero_dir))
+        with pytest.raises(VLLMValidationError, match="already in use"):
+            await generate(policy, 0)
+        for rank in range(2):
+            assert (await generate(current, rank))[0] == original
+            assert (await generate(reference, rank))[0] == baseline
+        assert await slots() == [[[123, 124]], [[123, 124]]]
+
+        await engine.pause_generation()
+        await engine.collective_rpc("drop_policy_on_rank_one")
+        with pytest.raises(RuntimeError, match="inconsistent resident LoRA"):
+            await engine.add_lora(reload(zero_dir))
+        with pytest.raises(RuntimeError, match="Incomplete DP LoRA update"):
+            await engine.resume_generation()
     finally:
         engine.shutdown()
 
 
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_resident_lora_update_dp2_ep(olmoe_lora_files):
-    """Resident LoRA updates invalidate stale KV and fail closed across DP ranks."""
-    asyncio.run(_run_olmoe_resident_lora_update(olmoe_lora_files))
+def test_olmoe_resident_lora_update_dp2_ep(olmoe_lora_files, tmp_path, monkeypatch):
+    """Reload only the policy slot, invalidate KV and recover from a partial write."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    asyncio.run(_run_olmoe_resident_lora_update(olmoe_lora_files, tmp_path))
