@@ -21,6 +21,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -142,6 +143,13 @@ class OpenAIServingModels:
             if isinstance(load_result, ErrorResponse):
                 raise ValueError(load_result.error.message)
 
+    @property
+    def _uses_static_dp_lora(self) -> bool:
+        config = self.engine_client.vllm_config
+        return (
+            resolve_dp_lora_mode(config.lora_config, config.parallel_config) == "static"
+        )
+
     def is_base_model(self, model_name: str) -> bool:
         return self.registry.is_base_model(model_name)
 
@@ -211,6 +219,8 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
+                if self._uses_static_dp_lora:
+                    return create_error_response(e)
                 return create_error_response(
                     message=str(e),
                     err_type="InternalServerError",
@@ -218,7 +228,11 @@ class OpenAIServingModels:
                 )
 
             previous = self.lora_requests.get(lora_name)
-            if previous is not None and previous.lora_path == lora_path:
+            if (
+                previous is not None
+                and previous.lora_path == lora_path
+                and not self._uses_static_dp_lora
+            ):
                 logger.warning(
                     "Reloaded LoRA adapter '%s' in place from the same path '%s'. "
                     "Prefix-cache blocks computed with its previous weights are "
@@ -246,6 +260,14 @@ class OpenAIServingModels:
             error_check_ret = await self._check_unload_lora_adapter_request(request)
             if error_check_ret is not None:
                 return error_check_ret
+
+            if self._uses_static_dp_lora:
+                adapter_id = self.lora_requests[lora_name].lora_int_id
+                try:
+                    if not await self.engine_client.remove_lora(adapter_id):
+                        raise RuntimeError(f"Failed to unload LoRA {lora_name!r}.")
+                except Exception as e:
+                    return create_error_response(e)
 
             # Safe to delete now since we hold the lock
             del self.lora_requests[lora_name]

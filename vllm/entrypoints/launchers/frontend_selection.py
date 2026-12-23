@@ -149,6 +149,24 @@ def _overridden_platform_hooks() -> list[str]:
     ]
 
 
+def uses_runtime_moe_dp_lora(
+    args: argparse.Namespace, model_config: "ModelConfig | None" = None
+) -> bool:
+    if not (
+        args.enable_lora
+        and args.data_parallel_size > 1
+        and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+    ):
+        return False
+    if model_config is None:
+        from vllm.engine.arg_utils import AsyncEngineArgs
+
+        model_config = AsyncEngineArgs.from_cli_args(
+            _as_served(args)
+        ).create_model_config()
+    return model_config.is_moe
+
+
 def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     """A feature the Rust frontend never reads, so it cannot refuse it (rule
     2)."""
@@ -161,6 +179,8 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
         return f"runner-{facts.runner_type}"
     if facts.supports_transcription:
         return "transcription-model"
+    if uses_runtime_moe_dp_lora(args, facts.model_config):
+        return "runtime-moe-dp-lora"
     if any(name.startswith("SAGEMAKER_") for name in os.environ):
         return "sagemaker"
     if plugins := _third_party_plugins(ENDPOINT_PLUGINS_GROUP):

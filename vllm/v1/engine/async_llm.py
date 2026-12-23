@@ -218,7 +218,9 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
+        self._dp_lora_manager = create_dp_lora_manager(
+            vllm_config, self.engine_core, self.output_processor
+        )
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -605,6 +607,11 @@ class AsyncLLM(EngineClient):
                 )
 
             for child_request in child_requests:
+                # An unload can abort unsent children between sends.
+                if child_request.lora_request and not self.output_processor.has_request(
+                    child_request.request_id
+                ):
+                    break
                 await self.engine_core.add_request_async(child_request)
                 if self.log_requests:
                     logger.info("Added request %s.", child_request.request_id)
@@ -697,6 +704,8 @@ class AsyncLLM(EngineClient):
                         internal_req_id
                     ):
                         break
+                    if not any_added and lora_request is not None:
+                        await self._dp_lora_manager.ensure_loaded(lora_request)
                     sp = input_chunk.sampling_params
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
@@ -1075,6 +1084,7 @@ class AsyncLLM(EngineClient):
         """
         if clear_cache and mode != "keep":
             await self.renderer.clear_mm_cache_async()
+        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.pause_generation_async(
             mode=mode, clear_cache=clear_cache
         )
@@ -1088,6 +1098,7 @@ class AsyncLLM(EngineClient):
 
     async def resume_generation(self) -> None:
         """Resume generation after `pause_generation`."""
+        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.resume_scheduler_async()
 
     async def is_paused(self) -> bool:
@@ -1347,6 +1358,7 @@ class AsyncLLM(EngineClient):
     ) -> None:
         if level >= 1:
             await self.renderer.clear_mm_cache_async()
+        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.sleep_async(level, mode, reset_connector)
 
         if self.logger_manager is not None:
@@ -1354,12 +1366,14 @@ class AsyncLLM(EngineClient):
 
     async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         await self.renderer.clear_mm_cache_async()
+        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.release_kv_cache_memory_async(reset_connector)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, 0)
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
+        self._dp_lora_manager.check_no_pending_update()
         fully_awake = await self.engine_core.wake_up_async(tags)
 
         if self.logger_manager is not None and fully_awake:
@@ -1370,6 +1384,7 @@ class AsyncLLM(EngineClient):
     async def checkpoint_prepare(
         self, mode: PauseMode = "wait", release_weights: bool = False
     ) -> str | None:
+        self._dp_lora_manager.check_no_pending_update()
         refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.

@@ -126,6 +126,11 @@ steps:
   - vllm/v1/worker/
   - tests/v1/distributed
   - tests/entrypoints/e2e/serve/instrumentator/readiness/
+  - tests/entrypoints/e2e/serve/lora/test_moe_dp_lora.py
+  - vllm/lora/dp_manager.py
+  - vllm/entrypoints/cli/serve.py
+  - vllm/entrypoints/launchers/frontend_selection.py
+  - vllm/entrypoints/openai/models/serving.py
   - vllm/entrypoints/serve/instrumentator/health.py
   - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
@@ -140,6 +145,7 @@ steps:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
   - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/readiness/test_ready_multi_gpu.py
+  - pytest -v -s tests/entrypoints/e2e/serve/lora/test_moe_dp_lora.py -m distributed
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - >-
     pytest -v -s

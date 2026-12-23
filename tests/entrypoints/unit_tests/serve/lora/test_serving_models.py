@@ -7,8 +7,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.config_utils import create_test_vllm_config
 from vllm import PoolingParams
-from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -35,10 +35,8 @@ async def _async_serving_models_init_with_mock() -> tuple[
     OpenAIServingModels, MagicMock
 ]:
     mock_engine_client = MagicMock(spec=EngineClient)
-    # Set the max_model_len attribute to avoid missing attribute
-    mock_model_config = MagicMock(spec=ModelConfig)
-    mock_model_config.max_model_len = 2048
-    mock_engine_client.model_config = mock_model_config
+    mock_engine_client.vllm_config = create_test_vllm_config()
+    mock_engine_client.model_config = mock_engine_client.vllm_config.model_config
     mock_engine_client.input_processor = MagicMock()
     mock_engine_client.renderer = MagicMock()
 
