@@ -251,9 +251,10 @@ class EngineClient(ABC):
         """Load a new LoRA adapter into the engine for future requests."""
         ...
 
+    @abstractmethod
     async def remove_lora(self, lora_id: int) -> bool:
         """Remove a LoRA adapter from the engine."""
-        raise NotImplementedError
+        ...
 
     @abstractmethod
     async def pause_generation(
