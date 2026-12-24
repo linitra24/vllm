@@ -256,10 +256,10 @@ class OpenAIServingModels:
                 return error_check_ret
 
             if self._dp_lora_mode:
-                adapter_id = self.lora_requests[lora_name].lora_int_id
                 try:
-                    if not await self.engine_client.remove_lora(adapter_id):
-                        raise RuntimeError(f"Failed to unload LoRA {lora_name!r}.")
+                    await self.engine_client.remove_lora(
+                        self.lora_requests[lora_name].lora_int_id
+                    )
                 except Exception as e:
                     return create_error_response(e)
 
