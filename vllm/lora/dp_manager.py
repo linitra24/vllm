@@ -200,8 +200,22 @@ class StaticDPLoRAManager(DPLoRAManager):
             self._updating = False
 
     async def _pause_and_clear_caches(self) -> None:
+        # DP cannot resume until all ranks have completed the pause handshake.
+        pause = asyncio.create_task(
+            self._client.pause_generation_async(mode="wait", clear_cache=False)
+        )
+        cancelled = None
+        while not pause.done():
+            try:
+                await asyncio.wait({pause})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        with self._shutdown_on_error():
+            pause.result()
+
         try:
-            await self._client.pause_generation_async(mode="wait", clear_cache=False)
+            if cancelled is not None:
+                raise cancelled
             if not await self._client.reset_prefix_cache_async(reset_connector=True):
                 raise RuntimeError("Failed to clear the prefix cache.")
             await self._client.reset_encoder_cache_async()
