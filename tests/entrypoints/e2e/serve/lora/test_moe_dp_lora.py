@@ -109,14 +109,12 @@ def test_moe_dp_lora_runtime(tmp_path: Path):
         with pytest.raises(openai.BadRequestError, match="slots are full"):
             load("extra", adapter)
 
-        zero_b_path = tmp_path / "zero-b"
-        policy_path.rename(zero_b_path)
-        shutil.copytree(adapter, policy_path)
-        load("policy", policy_path, inplace=True)
+        load("policy", adapter, inplace=True)
         assert generate("policy") == reference
+        assert generate("reference", cached=True) == reference
 
-        load("policy", zero_b_path, inplace=True)
-        assert generate("policy") == policy
+        load("policy", policy_path, inplace=True)
+        assert generate("policy", cached=True) == policy
 
         with client.completions.create(
             model="reference",
@@ -129,20 +127,20 @@ def test_moe_dp_lora_runtime(tmp_path: Path):
             next(stream)
             with pytest.raises(openai.BadRequestError, match="in use"):
                 unload()
-            load("reference", zero_b_path, inplace=True)
+            load("reference", policy_path, inplace=True)
             assert list(stream)[-1].choices[0].finish_reason == "length"
         assert generate("reference") == policy
         unload()
         with pytest.raises(openai.NotFoundError):
             generate("reference")
-        load("policy", zero_b_path, inplace=True)
-        load("extra", policy_path)
-        assert generate("policy") == policy
+        load("policy", policy_path, inplace=True)
+        load("extra", adapter)
+        assert generate("policy", cached=True) == policy
         assert generate("extra") == reference
 
         partial = tmp_path / "partial"
         partial.mkdir()
-        (partial / "rank-0").symlink_to(policy_path)
+        (partial / "rank-0").symlink_to(adapter)
         with pytest.raises(openai.InternalServerError, match="Restart"):
             load("policy", partial, inplace=True)
         with pytest.raises((openai.InternalServerError, openai.APIConnectionError)):

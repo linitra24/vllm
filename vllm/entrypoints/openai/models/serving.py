@@ -114,6 +114,11 @@ class OpenAIServingModels:
         self.static_lora_modules = lora_modules
         self.lora_requests: dict[str, LoRARequest] = {}
         self.lora_id_counter = AtomicCounter(0)
+        config = getattr(engine_client, "vllm_config", None)
+        lora_config = getattr(config, "lora_config", None)
+        self._dp_lora_mode = lora_config and resolve_dp_lora_mode(
+            lora_config, config.parallel_config
+        )
 
         self.lora_resolvers: list[LoRAResolver] = []
         for lora_resolver_name in LoRAResolverRegistry.get_supported_resolvers():
@@ -142,13 +147,6 @@ class OpenAIServingModels:
             )
             if isinstance(load_result, ErrorResponse):
                 raise ValueError(load_result.error.message)
-
-    @property
-    def _uses_static_dp_lora(self) -> bool:
-        config = self.engine_client.vllm_config
-        return (
-            resolve_dp_lora_mode(config.lora_config, config.parallel_config) == "static"
-        )
 
     def is_base_model(self, model_name: str) -> bool:
         return self.registry.is_base_model(model_name)
@@ -219,7 +217,7 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
-                if self._uses_static_dp_lora:
+                if self._dp_lora_mode:
                     return create_error_response(e)
                 return create_error_response(
                     message=str(e),
@@ -228,11 +226,7 @@ class OpenAIServingModels:
                 )
 
             previous = self.lora_requests.get(lora_name)
-            if (
-                previous is not None
-                and previous.lora_path == lora_path
-                and not self._uses_static_dp_lora
-            ):
+            if previous is not None and previous.lora_path == lora_path:
                 logger.warning(
                     "Reloaded LoRA adapter '%s' in place from the same path '%s'. "
                     "Prefix-cache blocks computed with its previous weights are "
@@ -261,7 +255,7 @@ class OpenAIServingModels:
             if error_check_ret is not None:
                 return error_check_ret
 
-            if self._uses_static_dp_lora:
+            if self._dp_lora_mode:
                 adapter_id = self.lora_requests[lora_name].lora_int_id
                 try:
                     if not await self.engine_client.remove_lora(adapter_id):

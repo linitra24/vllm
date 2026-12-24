@@ -72,6 +72,9 @@ class StaticDPLoRAManager(DPLoRAManager):
         in_use: Callable[[int, bool], bool],
     ) -> None:
         super().__init__(client)
+        self._allow_updates = envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+        if self._allow_updates and client.client_count > 1:
+            raise ValueError("Runtime DP LoRA requires a single API server.")
         self._capacity = capacity
         self._in_use = in_use
         self._adapters: dict[int, tuple[str, str, bool]] = {}
@@ -83,19 +86,26 @@ class StaticDPLoRAManager(DPLoRAManager):
         return request.lora_name, request.lora_path, request.is_3d_lora_weight
 
     async def add_lora(self, request: LoRARequest) -> bool:
-        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+        if self._allow_updates:
             await self._load(request)
+        elif request.load_inplace:
+            raise VLLMValidationError(
+                "load_inplace requires VLLM_ALLOW_RUNTIME_LORA_UPDATING=1."
+            )
         else:
-            await self.ensure_loaded(request)
+            await asyncio.shield(self._load(request))
         return True
 
     async def remove_lora(self, lora_id: int) -> bool:
-        if not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
-            raise VLLMValidationError("Static data-parallel LoRAs cannot be unloaded.")
+        if not self._allow_updates:
+            raise VLLMValidationError(
+                "Unloading LoRAs requires VLLM_ALLOW_RUNTIME_LORA_UPDATING=1."
+            )
         async with self._lock:
             if lora_id not in self._adapters:
                 raise VLLMValidationError(f"LoRA {lora_id} is not loaded.")
             await self._update(lora_id, None)
+            del self._adapters[lora_id]
         return True
 
     async def ensure_loaded(self, request: LoRARequest | None) -> None:
@@ -103,16 +113,13 @@ class StaticDPLoRAManager(DPLoRAManager):
         if request is None:
             return
         if request.load_inplace:
-            raise VLLMValidationError(
-                "Use load_inplace only with add_lora and "
-                "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1."
-            )
+            raise VLLMValidationError("Use load_inplace only with add_lora.")
         if self._adapters.get(request.lora_int_id) == self._identity(request):
             return
         # A request that was still being tokenized must not reload an old ID.
-        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+        if self._allow_updates:
             raise VLLMValidationError(f"LoRA {request.lora_name!r} is not loaded.")
-        await asyncio.shield(self._load(request))
+        await self.add_lora(request)
 
     async def _load(self, request: LoRARequest) -> None:
         adapter_id = request.lora_int_id
@@ -120,13 +127,13 @@ class StaticDPLoRAManager(DPLoRAManager):
         async with self._lock:
             current = self._adapters.get(adapter_id)
             if current is not None:
-                if current == identity and not request.load_inplace:
-                    return
-                if not request.load_inplace or current[0] != request.lora_name:
+                if request.load_inplace and current[0] == request.lora_name:
+                    await self._update(adapter_id, request)
+                    self._adapters[adapter_id] = identity
+                elif current != identity:
                     raise VLLMValidationError(
                         f"Data-parallel LoRA adapter ID {adapter_id} is already in use."
                     )
-                await self._update(adapter_id, request)
                 return
             if self._load_failed:
                 raise VLLMValidationError(
@@ -162,7 +169,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         try:
             yield
         except (Exception, asyncio.CancelledError) as exc:
-            if not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+            if not self._allow_updates:
                 raise
             message = "DP LoRA change failed. Restart the service."
             logger.exception(message)
@@ -180,7 +187,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         try:
             if await self._client.is_scheduler_paused_async():
                 raise VLLMValidationError("Cannot update LoRA while paused.")
-            await self._pause_and_clear_caches()
+            await self._pause()
             with self._shutdown_on_error():
                 if request is None:
                     success = await self._client.call_utility_consensus_async(
@@ -191,17 +198,14 @@ class StaticDPLoRAManager(DPLoRAManager):
                 if not success:
                     raise RuntimeError(f"Failed to change LoRA {adapter_id}.")
                 await self._client.resume_scheduler_async()
-
-            if request is None:
-                del self._adapters[adapter_id]
-            else:
-                self._adapters[adapter_id] = self._identity(request)
         finally:
             self._updating = False
 
-    async def _pause_and_clear_caches(self) -> None:
+    async def _pause(self) -> None:
         # DP cannot resume until all ranks have completed the pause handshake.
         pause = asyncio.create_task(
+            # TODO: Include the LoRA version in cache keys and refresh them
+            # for queued and preempted requests to avoid stale KV reuse.
             self._client.pause_generation_async(mode="wait", clear_cache=False)
         )
         cancelled = None
@@ -212,18 +216,10 @@ class StaticDPLoRAManager(DPLoRAManager):
                 cancelled = exc
         with self._shutdown_on_error():
             pause.result()
-
-        try:
-            if cancelled is not None:
-                raise cancelled
-            if not await self._client.reset_prefix_cache_async(reset_connector=True):
-                raise RuntimeError("Failed to clear the prefix cache.")
-            await self._client.reset_encoder_cache_async()
-        except BaseException:
-            # No weights changed, so the old adapter is safe to serve.
-            with self._shutdown_on_error():
-                await self._client.resume_scheduler_async()
-            raise
+            if cancelled is None:
+                return
+            await self._client.resume_scheduler_async()
+        raise cancelled
 
 
 def create_dp_lora_manager(
@@ -236,7 +232,5 @@ def create_dp_lora_manager(
         lora_config is not None
         and resolve_dp_lora_mode(lora_config, vllm_config.parallel_config) == "static"
     ):
-        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING and client.client_count > 1:
-            raise ValueError("Runtime DP LoRA requires a single API server.")
         return StaticDPLoRAManager(client, lora_config.max_loras, in_use)
     return DPLoRAManager(client)
