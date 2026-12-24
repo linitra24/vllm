@@ -597,7 +597,7 @@ A failed preload prevents startup.
 With runtime updates disabled, a standalone Python `AsyncLLM` instance can load an adapter on all ranks by passing a `LoRARequest` to inference.
 Adapters cannot be unloaded or replaced in this mode.
 
-With `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`, `vllm serve` uses a single Python API server.
+With `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`, pass `--api-server-count 1` to `vllm serve` to use a single Python API server.
 Use [in-place reloading](#in-place-lora-reloading) to load an adapter for the first time or update it by name.
 Updates reuse the adapter ID even at full capacity.
 Call `/v1/unload_lora_adapter` to free a slot on every rank.

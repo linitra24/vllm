@@ -20,10 +20,7 @@ from vllm.entrypoints.common.stale_rust_frontend import warn_if_rust_frontend_st
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
-from vllm.entrypoints.launchers.frontend_selection import (
-    select_frontend,
-    uses_runtime_moe_dp_lora,
-)
+from vllm.entrypoints.launchers.frontend_selection import select_frontend
 from vllm.entrypoints.launchers.launcher import (
     _ENGINE_TEARDOWN_S,
     create_server_socket,
@@ -152,9 +149,6 @@ class ServeSubcommand(CLISubcommand):
                         "(%d) for hybrid LB mode.",
                         args.api_server_count,
                     )
-            elif uses_runtime_moe_dp_lora(args):
-                # Runtime adapters share one frontend registry across DP ranks.
-                args.api_server_count = 1
             else:
                 args.api_server_count = args.data_parallel_size
                 if args.api_server_count > 1:

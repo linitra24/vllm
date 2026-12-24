@@ -50,6 +50,7 @@ def test_moe_dp_lora_runtime(tmp_path: Path):
 
     args = [
         "--data-parallel-size=2",
+        "--api-server-count=1",
         f"--worker-cls={__name__}.RankLocalWorker",
         "--enable-expert-parallel",
         "--enable-lora",
