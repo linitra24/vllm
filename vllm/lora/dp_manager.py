@@ -2,17 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Literal
 
 from vllm import envs
 from vllm.config import LoRAConfig, ParallelConfig, VllmConfig
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
+from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core_client import AsyncMPClient
+
+
+logger = init_logger(__name__)
 
 
 def resolve_dp_lora_mode(
@@ -37,19 +41,12 @@ def resolve_dp_lora_mode(
     return "static"
 
 
-@dataclass
-class _PendingUpdate:
-    adapter_id: int
-    phase: Literal["preparing", "writing", "resuming"] = "preparing"
-    target: tuple[str, str, bool] | None = None
-
-
 class DPLoRAManager:
     """Frontend coordination of LoRA registration and removal."""
 
     def __init__(self, client: "AsyncMPClient") -> None:
         self._client = client
-        self._pending_update: _PendingUpdate | None = None
+        self._updating = False
 
     async def add_lora(self, request: LoRARequest) -> bool:
         return await self._client.add_lora_async(request)
@@ -60,19 +57,19 @@ class DPLoRAManager:
     async def ensure_loaded(self, request: LoRARequest | None) -> None:
         pass
 
-    def check_no_pending_update(self, retry_id: int | None = None) -> None:
-        if self._pending_update and self._pending_update.adapter_id != retry_id:
-            raise VLLMValidationError(
-                "Incomplete DP LoRA update. Retry LoRA "
-                f"{self._pending_update.adapter_id} before resuming generation."
-            )
+    def check_not_updating(self) -> None:
+        if self._updating:
+            raise RetryableRequestError("DP LoRA update in progress. Retry later.")
 
 
 class StaticDPLoRAManager(DPLoRAManager):
     """Keep adapter slots identical and resident across DP ranks."""
 
     def __init__(
-        self, client: "AsyncMPClient", capacity: int, in_use: Callable[[int], bool]
+        self,
+        client: "AsyncMPClient",
+        capacity: int,
+        in_use: Callable[[int, bool], bool],
     ) -> None:
         super().__init__(client)
         self._capacity = capacity
@@ -85,14 +82,6 @@ class StaticDPLoRAManager(DPLoRAManager):
     def _identity(request: LoRARequest) -> tuple[str, str, bool]:
         return request.lora_name, request.lora_path, request.is_3d_lora_weight
 
-    def _check_change(self, retry_id: int | None) -> None:
-        self.check_no_pending_update(retry_id)
-        if self._load_failed:
-            raise VLLMValidationError(
-                "A previous LoRA load may have left DP ranks out of sync. "
-                "Restart the engine before changing adapters."
-            )
-
     async def add_lora(self, request: LoRARequest) -> bool:
         if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
             await self._load(request)
@@ -104,15 +93,13 @@ class StaticDPLoRAManager(DPLoRAManager):
         if not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
             raise VLLMValidationError("Static data-parallel LoRAs cannot be unloaded.")
         async with self._lock:
-            self._check_change(lora_id)
             if lora_id not in self._adapters:
                 raise VLLMValidationError(f"LoRA {lora_id} is not loaded.")
             await self._update(lora_id, None)
         return True
 
     async def ensure_loaded(self, request: LoRARequest | None) -> None:
-        if self._pending_update:
-            raise RetryableRequestError("DP LoRA update in progress. Retry later.")
+        self.check_not_updating()
         if request is None:
             return
         if request.load_inplace:
@@ -131,7 +118,6 @@ class StaticDPLoRAManager(DPLoRAManager):
         adapter_id = request.lora_int_id
         identity = self._identity(request)
         async with self._lock:
-            self._check_change(adapter_id if request.load_inplace else None)
             current = self._adapters.get(adapter_id)
             if current is not None:
                 if current == identity and not request.load_inplace:
@@ -142,6 +128,11 @@ class StaticDPLoRAManager(DPLoRAManager):
                     )
                 await self._update(adapter_id, request)
                 return
+            if self._load_failed:
+                raise VLLMValidationError(
+                    "A previous LoRA load may have left DP ranks out of sync. "
+                    "Restart the engine before loading another adapter."
+                )
             if len(self._adapters) >= self._capacity:
                 raise VLLMValidationError(
                     "Data-parallel LoRA GPU slots are full "
@@ -152,11 +143,10 @@ class StaticDPLoRAManager(DPLoRAManager):
                 if not await self._client.add_lora_async(request):
                     raise RuntimeError("add_lora returned False")
             except (Exception, asyncio.CancelledError) as e:
-                if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
-                    await self._client.remove_lora_async(adapter_id)
-                ranks = await self._client.call_utility_all_async("list_loras")
-                if any(adapter_id in loras for loras in ranks):
-                    raise
+                with self._shutdown_on_error():
+                    ranks = await self._client.call_utility_all_async("list_loras")
+                    if any(adapter_id in loras for loras in ranks):
+                        raise
                 self._load_failed = False
                 if isinstance(e, asyncio.CancelledError):
                     raise
@@ -166,83 +156,66 @@ class StaticDPLoRAManager(DPLoRAManager):
             self._adapters[adapter_id] = identity
             self._load_failed = False
 
-    async def _pause(self) -> None:
-        # DP cannot resume until every rank has finished the pause handshake.
-        pause = asyncio.create_task(
-            self._client.pause_generation_async(mode="wait", clear_cache=False)
-        )
-        cancelled = False
-        while not pause.done():
-            try:
-                await asyncio.wait([pause])
-            except asyncio.CancelledError:
-                cancelled = True
-        pause.result()
-        if cancelled:
-            raise asyncio.CancelledError
+    @contextmanager
+    def _shutdown_on_error(self) -> Generator[None]:
+        # An unconfirmed write or resume can leave ranks out of sync.
+        try:
+            yield
+        except (Exception, asyncio.CancelledError) as exc:
+            if not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+                raise
+            message = "DP LoRA change failed. Restart the service."
+            logger.exception(message)
+            self._client.shutdown()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise RuntimeError(message) from exc
 
-    async def _prepare_update(self, adapter_id: int) -> _PendingUpdate:
-        if self._pending_update:
-            # A previous rollback could not confirm the resume.
-            await self._client.resume_scheduler_async()
-        self._pending_update = pending = _PendingUpdate(adapter_id)
+    async def _update(self, adapter_id: int, request: LoRARequest | None) -> None:
+        # A wait pause drains normal generation but not open input streams.
+        if self._in_use(adapter_id, request is not None):
+            raise VLLMValidationError(f"LoRA {adapter_id} is in use. Retry later.")
+
+        self._updating = True
         try:
             if await self._client.is_scheduler_paused_async():
                 raise VLLMValidationError("Cannot update LoRA while paused.")
-        except BaseException:
-            self._pending_update = None
-            raise
+            await self._pause_and_clear_caches()
+            with self._shutdown_on_error():
+                if request is None:
+                    success = await self._client.call_utility_consensus_async(
+                        "remove_lora", adapter_id
+                    )
+                else:
+                    success = await self._client.add_lora_async(request)
+                if not success:
+                    raise RuntimeError(f"Failed to change LoRA {adapter_id}.")
+                await self._client.resume_scheduler_async()
+
+            if request is None:
+                del self._adapters[adapter_id]
+            else:
+                self._adapters[adapter_id] = self._identity(request)
+        finally:
+            self._updating = False
+
+    async def _pause_and_clear_caches(self) -> None:
         try:
-            await self._pause()
+            await self._client.pause_generation_async(mode="wait", clear_cache=False)
             if not await self._client.reset_prefix_cache_async(reset_connector=True):
                 raise RuntimeError("Failed to clear the prefix cache.")
             await self._client.reset_encoder_cache_async()
         except BaseException:
             # No weights changed, so the old adapter is safe to serve.
-            await self._client.resume_scheduler_async()
-            self._pending_update = None
+            with self._shutdown_on_error():
+                await self._client.resume_scheduler_async()
             raise
-        pending.phase = "writing"
-        return pending
-
-    async def _update(self, adapter_id: int, request: LoRARequest | None) -> None:
-        # A wait pause leaves queued requests and open input streams in place.
-        if self._in_use(adapter_id):
-            raise VLLMValidationError(f"LoRA {adapter_id} is in use. Retry later.")
-        target = self._identity(request) if request else None
-        pending = self._pending_update
-        if pending is None or pending.phase == "preparing":
-            pending = await self._prepare_update(adapter_id)
-
-        # After a partial write only a full retry is safe. After a successful
-        # write, retry just the resume, even for a same-path replacement.
-        if pending.phase == "writing":
-            if request is None:
-                await self._client.remove_lora_async(adapter_id)
-                ranks = await self._client.call_utility_all_async("list_loras")
-                if any(adapter_id in loras for loras in ranks):
-                    raise RuntimeError(
-                        f"Failed to unload LoRA {adapter_id} on all ranks."
-                    )
-            elif not await self._client.add_lora_async(request):
-                raise RuntimeError("add_lora returned False")
-            pending.target = target
-            pending.phase = "resuming"
-        elif pending.target != target:
-            raise VLLMValidationError("Retry the completed LoRA operation to resume.")
-
-        await self._client.resume_scheduler_async()
-        if target is None:
-            del self._adapters[adapter_id]
-        else:
-            self._adapters[adapter_id] = target
-        self._pending_update = None
 
 
 def create_dp_lora_manager(
     vllm_config: VllmConfig,
     client: "AsyncMPClient",
-    in_use: Callable[[int], bool],
+    in_use: Callable[[int, bool], bool],
 ) -> DPLoRAManager:
     lora_config = vllm_config.lora_config
     if (

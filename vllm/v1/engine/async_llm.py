@@ -1078,7 +1078,6 @@ class AsyncLLM(EngineClient):
         """
         if clear_cache and mode != "keep":
             await self.renderer.clear_mm_cache_async()
-        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.pause_generation_async(
             mode=mode, clear_cache=clear_cache
         )
@@ -1092,7 +1091,7 @@ class AsyncLLM(EngineClient):
 
     async def resume_generation(self) -> None:
         """Resume generation after `pause_generation`."""
-        self._dp_lora_manager.check_no_pending_update()
+        self._dp_lora_manager.check_not_updating()
         await self.engine_core.resume_scheduler_async()
 
     async def is_paused(self) -> bool:
@@ -1352,7 +1351,6 @@ class AsyncLLM(EngineClient):
     ) -> None:
         if level >= 1:
             await self.renderer.clear_mm_cache_async()
-        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.sleep_async(level, mode, reset_connector)
 
         if self.logger_manager is not None:
@@ -1360,14 +1358,13 @@ class AsyncLLM(EngineClient):
 
     async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         await self.renderer.clear_mm_cache_async()
-        self._dp_lora_manager.check_no_pending_update()
         await self.engine_core.release_kv_cache_memory_async(reset_connector)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, 0)
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
-        self._dp_lora_manager.check_no_pending_update()
+        self._dp_lora_manager.check_not_updating()
         fully_awake = await self.engine_core.wake_up_async(tags)
 
         if self.logger_manager is not None and fully_awake:
@@ -1378,7 +1375,6 @@ class AsyncLLM(EngineClient):
     async def checkpoint_prepare(
         self, mode: PauseMode = "wait", release_weights: bool = False
     ) -> str | None:
-        self._dp_lora_manager.check_no_pending_update()
         refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.

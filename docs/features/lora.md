@@ -603,14 +603,18 @@ Updates reuse the adapter ID even at full capacity.
 Call `/v1/unload_lora_adapter` to free a slot on every rank.
 With `AsyncLLM`, use `add_lora` before inference and `remove_lora` to unload an adapter.
 
-If an adapter has running or queued requests, replacing or unloading it returns HTTP 400.
-Retry after those requests finish.
-During replacement or removal, running requests for other models finish, queued requests wait, and new requests receive HTTP 503.
+vLLM rejects updates and removals if generation is already paused.
+Wait for the operation to finish before pausing, sleeping, or checkpointing the engine.
+An in-place update waits for running requests to finish with the old weights.
+Queued requests resume with the new weights.
+If a request is still streaming input to the adapter, retry the update after the input stream closes.
+To unload an adapter, wait for all its running and queued requests to finish.
+During replacement or removal, new inference requests receive HTTP 503.
 vLLM clears the prefix and encoder caches on every rank before changing weights.
 
-If cache clearing fails, vLLM resumes generation with the old weights.
-If only some ranks may have changed weights, generation stays paused until you retry the update or removal on the same adapter.
-If all ranks finished but resuming failed, repeat the same operation to retry only the resume.
+If cache clearing fails, vLLM attempts to resume generation with the old weights.
+If vLLM cannot confirm that all ranks completed the change or resumed scheduling, it shuts down the engine.
+Restart the service before sending more requests.
 
 ### EPLB Compatibility
 

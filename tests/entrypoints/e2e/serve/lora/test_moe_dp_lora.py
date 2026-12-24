@@ -118,17 +118,6 @@ def test_moe_dp_lora_runtime(tmp_path: Path):
         load("policy", zero_b_path, inplace=True)
         assert generate("policy") == policy
 
-        partial = tmp_path / "partial"
-        partial.mkdir()
-        (partial / "rank-0").symlink_to(policy_path)
-        with pytest.raises(openai.NotFoundError):
-            load("policy", partial, inplace=True)
-        with pytest.raises(openai.InternalServerError) as exc:
-            generate("policy")
-        assert exc.value.status_code == 503
-        load("policy", policy_path, inplace=True)
-        assert generate("policy") == reference
-
         with client.completions.create(
             model="reference",
             prompt=PROMPTS[0],
@@ -139,10 +128,10 @@ def test_moe_dp_lora_runtime(tmp_path: Path):
         ) as stream:
             next(stream)
             with pytest.raises(openai.BadRequestError, match="in use"):
-                load("reference", zero_b_path, inplace=True)
-            with pytest.raises(openai.BadRequestError, match="in use"):
                 unload()
+            load("reference", zero_b_path, inplace=True)
             assert list(stream)[-1].choices[0].finish_reason == "length"
+        assert generate("reference") == policy
         unload()
         with pytest.raises(openai.NotFoundError):
             generate("reference")
@@ -150,3 +139,11 @@ def test_moe_dp_lora_runtime(tmp_path: Path):
         load("extra", policy_path)
         assert generate("policy") == policy
         assert generate("extra") == reference
+
+        partial = tmp_path / "partial"
+        partial.mkdir()
+        (partial / "rank-0").symlink_to(policy_path)
+        with pytest.raises(openai.InternalServerError, match="Restart"):
+            load("policy", partial, inplace=True)
+        with pytest.raises((openai.InternalServerError, openai.APIConnectionError)):
+            generate("policy")
