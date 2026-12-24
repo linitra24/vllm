@@ -614,6 +614,12 @@ class OutputProcessor:
     def has_request(self, request_id: str) -> bool:
         return request_id in self.request_states
 
+    def has_lora_requests(self, lora_id: int) -> bool:
+        return any(
+            state.lora_request is not None and state.lora_request.lora_int_id == lora_id
+            for state in self.request_states.values()
+        )
+
     def get_num_queued_tokens(self) -> int:
         """Total prompt tokens of requests currently in the prefill phase.
 
