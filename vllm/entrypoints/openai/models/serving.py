@@ -116,8 +116,9 @@ class OpenAIServingModels:
         self.lora_id_counter = AtomicCounter(0)
         config = getattr(engine_client, "vllm_config", None)
         lora_config = getattr(config, "lora_config", None)
-        self._dp_lora_mode = lora_config and resolve_dp_lora_mode(
-            lora_config, config.parallel_config
+        self._use_static_dp_lora = (
+            lora_config is not None
+            and resolve_dp_lora_mode(lora_config, config.parallel_config) is not None
         )
 
         self.lora_resolvers: list[LoRAResolver] = []
@@ -217,7 +218,7 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
-                if self._dp_lora_mode:
+                if self._use_static_dp_lora:
                     return create_error_response(e)
                 return create_error_response(
                     message=str(e),
@@ -255,7 +256,7 @@ class OpenAIServingModels:
             if error_check_ret is not None:
                 return error_check_ret
 
-            if self._dp_lora_mode:
+            if self._use_static_dp_lora:
                 try:
                     await self.engine_client.remove_lora(
                         self.lora_requests[lora_name].lora_int_id
