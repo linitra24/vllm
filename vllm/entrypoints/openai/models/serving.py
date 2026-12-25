@@ -19,8 +19,9 @@ from vllm.entrypoints.serve.lora.protocol import (
     LoadLoRAAdapterRequest,
     UnloadLoRAAdapterRequest,
 )
-from vllm.exceptions import LoRAAdapterNotFoundError
+from vllm.exceptions import LoRAAdapterNotFoundError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -113,6 +114,13 @@ class OpenAIServingModels:
         self.static_lora_modules = lora_modules
         self.lora_requests: dict[str, LoRARequest] = {}
         self.lora_id_counter = AtomicCounter(0)
+        config = getattr(engine_client, "vllm_config", None)
+        lora_config = getattr(config, "lora_config", None)
+        self._use_static_dp_lora = (
+            config is not None
+            and lora_config is not None
+            and resolve_dp_lora_mode(lora_config, config.parallel_config) is not None
+        )
 
         self.lora_resolvers: list[LoRAResolver] = []
         for lora_resolver_name in LoRAResolverRegistry.get_supported_resolvers():
@@ -211,6 +219,8 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
+                if self._use_static_dp_lora and isinstance(e, VLLMValidationError):
+                    return create_error_response(e)
                 return create_error_response(
                     message=str(e),
                     err_type="InternalServerError",
@@ -247,7 +257,16 @@ class OpenAIServingModels:
             if error_check_ret is not None:
                 return error_check_ret
 
-            # Safe to delete now since we hold the lock
+            if self._use_static_dp_lora:
+                lora_id = self.lora_requests[lora_name].lora_int_id
+                try:
+                    if not await self.engine_client.remove_lora(lora_id):
+                        raise RuntimeError(
+                            f"Failed to unload LoRA adapter '{lora_name}'."
+                        )
+                except Exception as e:
+                    return create_error_response(e)
+
             del self.lora_requests[lora_name]
             logger.info("Removed LoRA adapter: name '%s'", lora_name)
             return f"Success: LoRA adapter '{lora_name}' removed successfully."
