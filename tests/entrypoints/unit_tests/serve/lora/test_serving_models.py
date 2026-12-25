@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import asyncio
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
-from tests.config_utils import create_test_vllm_config
 from vllm import PoolingParams
-from vllm.config import LoRAConfig, ModelConfig, ParallelConfig
+from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -22,15 +20,8 @@ from vllm.entrypoints.serve.lora.protocol import (
     LoadLoRAAdapterRequest,
     UnloadLoRAAdapterRequest,
 )
-from vllm.exceptions import (
-    RetryableRequestError,
-    VLLMNotFoundError,
-    VLLMServerError,
-    VLLMValidationError,
-)
-from vllm.lora.dp_manager import create_dp_lora_manager
+from vllm.exceptions import VLLMNotFoundError
 from vllm.lora.request import LoRARequest
-from vllm.v1.engine.core_client import AsyncMPClient
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 BASE_MODEL_PATHS = [BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME)]
@@ -133,108 +124,6 @@ async def test_load_lora_adapter_base_model_name(load_inplace: bool):
     assert response.error.code == HTTPStatus.BAD_REQUEST
     assert len(serving_models.lora_requests) == 0
     mock_engine_client.add_lora.assert_not_called()
-
-
-@pytest.fixture
-def dp_loras(monkeypatch):
-    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
-    config = create_test_vllm_config(
-        {"model_type": "olmoe", "architectures": ["OlmoeForCausalLM"]},
-        parallel_config=ParallelConfig(data_parallel_size=2),
-        lora_config=LoRAConfig(max_loras=2),
-    )
-
-    class Client:
-        client_count = 1
-        add_lora_async = AsyncMock(return_value=True)
-        call_utility_all_async = AsyncMock(return_value=[True, True])
-        call_utility_consensus_async = AsyncMPClient.call_utility_consensus_async
-
-    client = Client()
-    check_idle = MagicMock()
-    manager = create_dp_lora_manager(config, client, check_idle)
-
-    class Engine:
-        vllm_config = config
-        model_config = config.model_config
-        renderer = input_processor = None
-        add_lora = manager.add_lora
-        remove_lora = manager.remove_lora
-
-    models = OpenAIServingModels(Engine(), BASE_MODEL_PATHS)
-    return models, manager, check_idle, client.call_utility_all_async
-
-
-@pytest.mark.asyncio
-async def test_dp_lora_unload(dp_loras):
-    models, manager, check_idle, rpc = dp_loras
-    load = LoadLoRAAdapterRequest(lora_name="a", lora_path="a")
-    unload = UnloadLoRAAdapterRequest(lora_name="a")
-    assert isinstance(await models.load_lora_adapter(load), str)
-    old = models.lora_requests["a"]
-    await models.load_lora_adapter(LoadLoRAAdapterRequest(lora_name="b", lora_path="b"))
-
-    for error, code in (
-        (VLLMValidationError("in use"), 400),
-        (RetryableRequestError(), 503),
-    ):
-        check_idle.side_effect = error
-        result = await models.unload_lora_adapter(unload)
-        assert result.error.code == code
-        rpc.assert_not_awaited()
-    check_idle.side_effect = None
-
-    started = asyncio.Event()
-    resume = asyncio.Event()
-
-    async def remove(method, adapter_id):
-        assert (method, adapter_id) == ("remove_lora", old.lora_int_id)
-        started.set()
-        await resume.wait()
-        return [True, True]
-
-    rpc.side_effect = remove
-    task = asyncio.create_task(models.unload_lora_adapter(unload))
-    await asyncio.wait_for(started.wait(), timeout=5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    with pytest.raises(VLLMValidationError):
-        await manager.ensure_loaded(old)
-    await manager.ensure_loaded(models.lora_requests["b"])
-
-    duplicate = asyncio.create_task(models.unload_lora_adapter(unload))
-    reload_task = asyncio.create_task(models.load_lora_adapter(load))
-    asyncio.get_running_loop().call_soon(resume.set)
-    assert (await duplicate).error.code == 404
-    assert isinstance(await reload_task, str)
-    rpc.assert_awaited_once()
-    new = models.lora_requests["a"]
-    assert new.lora_int_id != old.lora_int_id
-    await manager.ensure_loaded(new)
-    with pytest.raises(VLLMValidationError):
-        await manager.ensure_loaded(old)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", [[True, False], [False, False], RuntimeError()])
-async def test_dp_lora_unload_failure(dp_loras, outcome):
-    models, manager, _, rpc = dp_loras
-    for name in ("a", "b"):
-        request = LoadLoRAAdapterRequest(lora_name=name, lora_path=name)
-        assert isinstance(await models.load_lora_adapter(request), str)
-    rpc.side_effect = [outcome]
-    result = await models.unload_lora_adapter(UnloadLoRAAdapterRequest(lora_name="a"))
-    assert result.error.code == 500
-    assert "restart" in result.error.message.lower()
-    with pytest.raises(VLLMServerError):
-        await manager.ensure_loaded(models.lora_requests["a"])
-    await manager.ensure_loaded(models.lora_requests["b"])
-    with pytest.raises(VLLMServerError):
-        await manager.add_lora(LoRARequest("c", 3, "c"))
-    with pytest.raises(VLLMServerError):
-        await manager.remove_lora(models.lora_requests["b"].lora_int_id)
-    rpc.assert_awaited_once()
 
 
 @pytest.mark.asyncio

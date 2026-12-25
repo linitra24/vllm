@@ -36,7 +36,6 @@ from vllm.exceptions import (
     MaxQueuedTokensError,
     ProfilerAlreadyActiveError,
     QueueOverflowError,
-    RetryableRequestError,
     VLLMClientError,
     VLLMValidationError,
 )
@@ -66,7 +65,7 @@ from vllm.v1.engine import (
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
-from vllm.v1.engine.core_client import DPLBAsyncMPClient, EngineCoreClient
+from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.exceptions import (
     EngineDeadError,
     EngineGenerateError,
@@ -94,20 +93,6 @@ from vllm.v1.metrics.stats import IterationStats
 logger = init_logger(__name__)
 
 _STAGING_POLL_INTERVAL_S = 0.5
-
-
-def _check_lora_idle(
-    processor: OutputProcessor, reqs_in_flight: Iterable[str], lora_id: int
-) -> None:
-    states = processor.request_states
-    if any(
-        s.lora_request is not None and s.lora_request.lora_int_id == lora_id
-        for s in states.values()
-    ):
-        raise VLLMValidationError(f"LoRA adapter {lora_id} is in use. Retry later.")
-    # abort() drops the local state before the engine confirms completion.
-    if any(req_id not in states for req_id in reqs_in_flight):
-        raise RetryableRequestError("Waiting for request completion. Retry later.")
 
 
 class InputStreamError(Exception):
@@ -233,15 +218,12 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        check_idle = None
-        if usage_context == UsageContext.OPENAI_API_SERVER and isinstance(
-            self.engine_core, DPLBAsyncMPClient
-        ):
-            check_idle = partial(
-                _check_lora_idle, self.output_processor, self.engine_core.reqs_in_flight
-            )
         self._dp_lora_manager = create_dp_lora_manager(
-            vllm_config, self.engine_core, check_idle
+            vllm_config,
+            self.engine_core,
+            self.output_processor.request_states
+            if usage_context == UsageContext.OPENAI_API_SERVER
+            else None,
         )
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
@@ -629,6 +611,9 @@ class AsyncLLM(EngineClient):
                 )
 
             for child_request in child_requests:
+                # abort() may have removed siblings during the previous send.
+                if not self.output_processor.has_request(child_request.request_id):
+                    continue
                 await self.engine_core.add_request_async(child_request)
                 if self.log_requests:
                     logger.info("Added request %s.", child_request.request_id)
@@ -700,7 +685,6 @@ class AsyncLLM(EngineClient):
             params=sampling_params,
             **inputs,  # type: ignore[arg-type]
         )
-        await self._dp_lora_manager.ensure_loaded(final_req.lora_request)
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
@@ -742,8 +726,7 @@ class AsyncLLM(EngineClient):
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
-                    # The adapter may have been unloaded while awaiting the first chunk.
-                    if not any_added and req.lora_request is not None:
+                    if not any_added:
                         await self._dp_lora_manager.ensure_loaded(req.lora_request)
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True

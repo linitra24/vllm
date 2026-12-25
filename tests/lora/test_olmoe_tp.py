@@ -19,6 +19,7 @@ from vllm.entrypoints.serve.lora.protocol import (
     LoadLoRAAdapterRequest,
     UnloadLoRAAdapterRequest,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -212,18 +213,21 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
-async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
-    engine = AsyncLLM.from_engine_args(
-        AsyncEngineArgs(
-            MODEL_PATH,
-            max_model_len=1024,
-            enable_lora=True,
-            enforce_eager=True,
-            hf_overrides={"head_dtype": "float32"},
-            data_parallel_size=2,
-            enable_expert_parallel=ep,
-        )
+def _dp2_args(ep: bool, max_loras: int = 1) -> AsyncEngineArgs:
+    return AsyncEngineArgs(
+        MODEL_PATH,
+        max_model_len=1024,
+        enable_lora=True,
+        max_loras=max_loras,
+        enforce_eager=True,
+        hf_overrides={"head_dtype": "float32"},
+        data_parallel_size=2,
+        enable_expert_parallel=ep,
     )
+
+
+async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
+    engine = AsyncLLM.from_engine_args(_dp2_args(ep))
     try:
         lora = LoRARequest("1", 1, lora_path)
         # Rank 0 must apply the adapter even before it receives any requests.
@@ -249,16 +253,7 @@ def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
 
 async def _run_dp2_lora_unload(lora_path: str) -> None:
     engine = AsyncLLM.from_engine_args(
-        AsyncEngineArgs(
-            MODEL_PATH,
-            max_model_len=1024,
-            enable_lora=True,
-            max_loras=2,
-            enforce_eager=True,
-            hf_overrides={"head_dtype": "float32"},
-            data_parallel_size=2,
-            enable_expert_parallel=True,
-        ),
+        _dp2_args(ep=True, max_loras=2),
         usage_context=UsageContext.OPENAI_API_SERVER,
     )
     try:
@@ -279,15 +274,14 @@ async def _run_dp2_lora_unload(lora_path: str) -> None:
             assert {m.id for m in available.data} == {MODEL_PATH, *names}
             expected = {models.lora_requests[n].lora_int_id for n in names}
             ranks = await engine.engine_core.call_utility_all_async("list_loras")
-            print(f"LoRA IDs on DP ranks: {ranks}")
             assert [set(ids) for ids in ranks] == [expected, expected]
 
-        def generate(name: str, rank: int):
+        def generate(adapter: LoRARequest, rank: int):
             return engine.generate(
                 PROMPTS[0],
                 vllm.SamplingParams(temperature=0, max_tokens=128, ignore_eos=True),
-                request_id=f"busy-{name}",
-                lora_request=models.lora_requests[name],
+                request_id=f"busy-{adapter.lora_name}",
+                lora_request=adapter,
                 data_parallel_rank=rank,
             )
 
@@ -299,7 +293,6 @@ async def _run_dp2_lora_unload(lora_path: str) -> None:
             result = final.outputs[0]
             assert result.finish_reason == "length"
             assert _output_matches(result.text.strip(), EXPECTED_LORA_OUTPUT[0])
-            print(f"{final.request_id} completed with {len(result.token_ids)} tokens")
 
         assert isinstance(await load("b"), str)
         full = await load("c")
@@ -309,18 +302,21 @@ async def _run_dp2_lora_unload(lora_path: str) -> None:
         await check_adapters("a", "b")
 
         unload = UnloadLoRAAdapterRequest(lora_name="a")
-        a = generate("a", 1)
+        adapter_a = models.lora_requests["a"]
+        a = generate(adapter_a, 1)
         assert not (await anext(a)).finished
         busy = await models.unload_lora_adapter(unload)
         assert isinstance(busy, ErrorResponse) and busy.error.code == 400
         assert "in use" in busy.error.message
         await finish(a)
 
-        b = generate("b", 0)
+        b = generate(models.lora_requests["b"], 0)
         assert not (await anext(b)).finished
         assert isinstance(await models.unload_lora_adapter(unload), str)
         assert not (await anext(b)).finished
         await check_adapters("b")
+        with pytest.raises(VLLMValidationError, match="not available"):
+            await anext(generate(adapter_a, 1))
         assert isinstance(await load("c"), str)
         await check_adapters("b", "c")
         await finish(b)

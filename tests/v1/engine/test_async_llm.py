@@ -30,7 +30,6 @@ from vllm.exceptions import (
     VLLMValidationError,
 )
 from vllm.inputs import PromptType
-from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.profiler.wrapper import (
@@ -39,9 +38,7 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
-from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.engine.async_llm import AsyncLLM, _check_lora_idle
-from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.loggers import (
     AggregatedLoggingStatLogger,
     LoggingStatLogger,
@@ -570,35 +567,6 @@ async def test_load(
             )
 
         assert not engine.output_processor.has_unfinished_requests()
-
-
-def test_dp_lora_unload_admission():
-    processor = OutputProcessor(tokenizer=None, collect_stats=False)
-    in_flight = set()
-    for name, adapter_id in (("a", 1), ("b", 2)):
-        request = EngineCoreRequest(
-            request_id=name,
-            external_req_id=name,
-            prompt_token_ids=[1],
-            mm_features=None,
-            sampling_params=SamplingParams(detokenize=False),
-            pooling_params=None,
-            arrival_time=0,
-            lora_request=LoRARequest(name, adapter_id, name),
-            cache_salt=None,
-            data_parallel_rank=None,
-        )
-        processor.add_request(request, None)
-        in_flight.add(name)
-
-    with pytest.raises(VLLMValidationError, match="in use"):
-        _check_lora_idle(processor, in_flight, 1)
-
-    processor.abort_requests(["a"], internal=True)
-    with pytest.raises(RetryableRequestError):
-        _check_lora_idle(processor, in_flight, 1)
-    in_flight.remove("a")
-    _check_lora_idle(processor, in_flight, 1)
 
 
 @pytest.mark.parametrize(

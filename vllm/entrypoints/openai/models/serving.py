@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import asyncio
+from asyncio import Lock
 from collections import defaultdict
-from functools import wraps
 from http import HTTPStatus
 
 from vllm.config import ModelConfig
@@ -84,21 +83,6 @@ class OpenAIModelRegistry:
         raise RuntimeError("The OpenAIModelRegistry has no LoRA support.")
 
 
-def _shield_dp_lora_update(func):
-    """Keep the name lock until both DP and serving registrations are updated."""
-
-    @wraps(func)
-    async def wrapper(self: "OpenAIServingModels", *args, **kwargs):
-        if not self._use_static_dp_lora:
-            return await func(self, *args, **kwargs)
-        task = asyncio.create_task(func(self, *args, **kwargs))
-        self._lora_updates.add(task)
-        task.add_done_callback(self._finish_lora_update)
-        return await asyncio.shield(task)
-
-    return wrapper
-
-
 class OpenAIServingModels:
     """Shared instance to hold data about the loaded base model(s) and adapters.
 
@@ -143,17 +127,11 @@ class OpenAIServingModels:
             self.lora_resolvers.append(
                 LoRAResolverRegistry.get_resolver(lora_resolver_name)
             )
-        self.lora_resolver_lock: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._lora_updates: set[asyncio.Task] = set()
+        self.lora_resolver_lock: dict[str, Lock] = defaultdict(Lock)
 
         self.model_config = self.engine_client.model_config
         self.renderer = self.engine_client.renderer
         self.input_processor = self.engine_client.input_processor
-
-    def _finish_lora_update(self, task: asyncio.Task) -> None:
-        self._lora_updates.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            logger.error("LoRA update failed", exc_info=error)
 
     async def init_static_loras(self):
         """Loads all static LoRA modules.
@@ -198,7 +176,6 @@ class OpenAIServingModels:
         model_list.data.extend(lora_cards)
         return model_list
 
-    @_shield_dp_lora_update
     async def load_lora_adapter(
         self, request: LoadLoRAAdapterRequest, base_model_name: str | None = None
     ) -> ErrorResponse | str:
@@ -269,7 +246,6 @@ class OpenAIServingModels:
             )
             return f"Success: LoRA adapter '{lora_name}' added successfully."
 
-    @_shield_dp_lora_update
     async def unload_lora_adapter(
         self, request: UnloadLoRAAdapterRequest
     ) -> ErrorResponse | str:
@@ -348,7 +324,6 @@ class OpenAIServingModels:
 
         return None
 
-    @_shield_dp_lora_update
     async def resolve_lora(self, lora_name: str) -> LoRARequest | ErrorResponse:
         """Attempt to resolve a LoRA adapter using available resolvers.
 
