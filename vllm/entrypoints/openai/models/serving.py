@@ -19,8 +19,9 @@ from vllm.entrypoints.serve.lora.protocol import (
     LoadLoRAAdapterRequest,
     UnloadLoRAAdapterRequest,
 )
-from vllm.exceptions import LoRAAdapterNotFoundError
+from vllm.exceptions import LoRAAdapterNotFoundError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -113,6 +114,12 @@ class OpenAIServingModels:
         self.static_lora_modules = lora_modules
         self.lora_requests: dict[str, LoRARequest] = {}
         self.lora_id_counter = AtomicCounter(0)
+        config = getattr(engine_client, "vllm_config", None)
+        lora_config = getattr(config, "lora_config", None)
+        self._use_static_dp_lora = (
+            lora_config is not None
+            and resolve_dp_lora_mode(lora_config, config.parallel_config) is not None
+        )
 
         self.lora_resolvers: list[LoRAResolver] = []
         for lora_resolver_name in LoRAResolverRegistry.get_supported_resolvers():
@@ -211,6 +218,8 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
+                if self._use_static_dp_lora and isinstance(e, VLLMValidationError):
+                    return create_error_response(e)
                 return create_error_response(
                     message=str(e),
                     err_type="InternalServerError",
@@ -302,6 +311,9 @@ class OpenAIServingModels:
                 err_type="NotFoundError",
                 status_code=HTTPStatus.NOT_FOUND,
             )
+
+        if self._use_static_dp_lora:
+            return create_error_response("MoE DP LoRA does not support unloading.")
 
         return None
 
