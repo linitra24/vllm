@@ -28,11 +28,6 @@ def resolve_dp_lora_mode(
             "Data-parallel LoRA requires internal load balancing. External/hybrid "
             "load balancing is not supported."
         )
-    if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
-        raise ValueError(
-            "Data-parallel LoRA requires VLLM_ALLOW_RUNTIME_LORA_UPDATING=0. "
-            "Dynamic MoE DP LoRA is not supported."
-        )
     if lora_config.max_cpu_loras != lora_config.max_loras:
         raise ValueError(
             "Static data-parallel LoRA requires max_cpu_loras == max_loras."
@@ -139,5 +134,7 @@ def create_dp_lora_manager(
         lora_config is not None
         and resolve_dp_lora_mode(lora_config, vllm_config.parallel_config) == "static"
     ):
+        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING and client.client_count > 1:
+            raise ValueError("Runtime MoE DP LoRA requires a single API server.")
         return StaticDPLoRAManager(client, lora_config.max_loras)
     return DPLoRAManager(client)
