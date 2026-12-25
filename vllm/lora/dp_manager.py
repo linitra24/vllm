@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from vllm import envs
 from vllm.config import LoRAConfig, ParallelConfig, VllmConfig
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMServerError, VLLMValidationError
 from vllm.lora.request import LoRARequest
 
 if TYPE_CHECKING:
@@ -54,38 +55,82 @@ class DPLoRAManager:
 class StaticDPLoRAManager(DPLoRAManager):
     """Keep adapter slots identical and resident across DP ranks."""
 
-    def __init__(self, client: "AsyncMPClient", capacity: int) -> None:
+    def __init__(
+        self,
+        client: "AsyncMPClient",
+        capacity: int,
+        check_idle: Callable[[int], None] | None = None,
+    ) -> None:
         super().__init__(client)
         self._capacity = capacity
+        self._check_idle = check_idle
         self._adapters: dict[int, tuple[str, str, bool]] = {}
-        self._load_failed = False
+        self._removing_id: int | None = None
+        self._update_failed = False
         self._lock = asyncio.Lock()
 
     @staticmethod
     def _identity(request: LoRARequest) -> tuple[str, str, bool]:
-        return request.lora_name, request.lora_path, request.is_3d_lora_weight
-
-    async def add_lora(self, request: LoRARequest) -> bool:
-        await self.ensure_loaded(request)
-        return True
-
-    async def remove_lora(self, lora_id: int) -> bool:
-        raise VLLMValidationError(
-            "Data-parallel LoRA adapters cannot be unloaded. Restart the "
-            "engine to release adapter slots."
-        )
-
-    async def ensure_loaded(self, request: LoRARequest | None) -> None:
-        if request is None:
-            return
         if request.load_inplace:
             raise VLLMValidationError(
                 "Data-parallel LoRA does not support load_inplace."
             )
+        return request.lora_name, request.lora_path, request.is_3d_lora_weight
+
+    async def add_lora(self, request: LoRARequest) -> bool:
+        await asyncio.shield(self._load(request, self._identity(request)))
+        return True
+
+    def _check_healthy(self) -> None:
+        if self._update_failed:
+            raise VLLMServerError(
+                "LoRA adapters may be out of sync across DP ranks. Restart the engine."
+            )
+
+    async def remove_lora(self, lora_id: int) -> bool:
+        if self._check_idle is None:
+            raise VLLMValidationError(
+                "Data-parallel LoRA adapters cannot be unloaded. Restart the "
+                "engine to release adapter slots."
+            )
+        async with self._lock:
+            self._check_healthy()
+            if lora_id not in self._adapters:
+                raise VLLMValidationError(f"LoRA adapter {lora_id} is not loaded.")
+            # No await between checking existing users and blocking new ones.
+            self._check_idle(lora_id)
+            self._removing_id = lora_id
+            try:
+                removed = await self._client.call_utility_consensus_async(
+                    "remove_lora", lora_id
+                )
+                if removed is not True:
+                    raise RuntimeError("remove_lora did not return True")
+            except BaseException as e:
+                self._update_failed = True
+                if not isinstance(e, Exception):
+                    raise
+                raise VLLMServerError(
+                    f"Failed to unload LoRA adapter {lora_id} on all DP ranks. "
+                    "Restart the engine."
+                ) from e
+            del self._adapters[lora_id]
+            self._removing_id = None
+            return True
+
+    async def ensure_loaded(self, request: LoRARequest | None) -> None:
+        if request is None:
+            return
         adapter_id = request.lora_int_id
+        if adapter_id == self._removing_id:
+            self._check_healthy()
+            raise VLLMValidationError(f"LoRA adapter {adapter_id} is being unloaded.")
         identity = self._identity(request)
         if self._adapters.get(adapter_id) == identity:
             return
+        # A request can outlive its registration while being tokenized.
+        if self._check_idle is not None:
+            raise VLLMValidationError(f"LoRA adapter {adapter_id} is not loaded.")
         # Finish loading even if the caller is cancelled so state stays accurate.
         await asyncio.shield(self._load(request, identity))
 
@@ -94,23 +139,19 @@ class StaticDPLoRAManager(DPLoRAManager):
     ) -> None:
         adapter_id = request.lora_int_id
         async with self._lock:
+            self._check_healthy()
             if adapter_id in self._adapters:
                 if self._adapters[adapter_id] != identity:
                     raise VLLMValidationError(
                         f"Data-parallel LoRA adapter ID {adapter_id} is already in use."
                     )
                 return
-            if self._load_failed:
-                raise VLLMValidationError(
-                    "A previous LoRA load may have left DP ranks out of sync. "
-                    "Restart the engine before loading another adapter."
-                )
             if len(self._adapters) >= self._capacity:
                 raise VLLMValidationError(
                     "Data-parallel LoRA GPU slots are full "
                     f"(max_loras={self._capacity})."
                 )
-            self._load_failed = True
+            self._update_failed = True
             try:
                 if not await self._client.add_lora_async(request):
                     raise RuntimeError("add_lora returned False")
@@ -118,23 +159,27 @@ class StaticDPLoRAManager(DPLoRAManager):
                 ranks = await self._client.call_utility_all_async("list_loras")
                 if any(adapter_id in loras for loras in ranks):
                     raise
-                self._load_failed = False
+                self._update_failed = False
                 raise VLLMValidationError(
                     f"Failed to load LoRA adapter {request.lora_name!r}: {e}"
                 ) from e
             self._adapters[adapter_id] = identity
-            self._load_failed = False
+            self._update_failed = False
 
 
 def create_dp_lora_manager(
-    vllm_config: VllmConfig, client: "AsyncMPClient"
+    vllm_config: VllmConfig,
+    client: "AsyncMPClient",
+    check_idle: Callable[[int], None] | None = None,
 ) -> DPLoRAManager:
     lora_config = vllm_config.lora_config
     if (
         lora_config is not None
         and resolve_dp_lora_mode(lora_config, vllm_config.parallel_config) == "static"
     ):
-        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING and client.client_count > 1:
+        if not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+            check_idle = None
+        elif client.client_count > 1:
             raise ValueError("Runtime MoE DP LoRA requires a single API server.")
-        return StaticDPLoRAManager(client, lora_config.max_loras)
+        return StaticDPLoRAManager(client, lora_config.max_loras, check_idle)
     return DPLoRAManager(client)

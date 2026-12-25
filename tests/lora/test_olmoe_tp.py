@@ -12,7 +12,15 @@ from safetensors.torch import load_file, save_file
 
 import vllm
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.entrypoints.openai.models.protocol import BaseModelPath, LoRAModulePath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.lora.protocol import (
+    LoadLoRAAdapterRequest,
+    UnloadLoRAAdapterRequest,
+)
 from vllm.lora.request import LoRARequest
+from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine.async_llm import AsyncLLM
 
 from ..utils import multi_gpu_test
@@ -237,3 +245,97 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
 def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
     """LoRA must work when the other DP rank is idle or serving base requests."""
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
+
+
+async def _run_dp2_lora_unload(lora_path: str) -> None:
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            MODEL_PATH,
+            max_model_len=1024,
+            enable_lora=True,
+            max_loras=2,
+            enforce_eager=True,
+            hf_overrides={"head_dtype": "float32"},
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+        ),
+        usage_context=UsageContext.OPENAI_API_SERVER,
+    )
+    try:
+        models = OpenAIServingModels(
+            engine,
+            [BaseModelPath(name=MODEL_PATH, model_path=MODEL_PATH)],
+            lora_modules=[LoRAModulePath(name="a", path=lora_path)],
+        )
+        await models.init_static_loras()
+
+        async def load(name: str):
+            return await models.load_lora_adapter(
+                LoadLoRAAdapterRequest(lora_name=name, lora_path=lora_path)
+            )
+
+        async def check_adapters(*names: str):
+            available = await models.show_available_models()
+            assert {m.id for m in available.data} == {MODEL_PATH, *names}
+            expected = {models.lora_requests[n].lora_int_id for n in names}
+            ranks = await engine.engine_core.call_utility_all_async("list_loras")
+            print(f"LoRA IDs on DP ranks: {ranks}")
+            assert [set(ids) for ids in ranks] == [expected, expected]
+
+        def generate(name: str, rank: int):
+            return engine.generate(
+                PROMPTS[0],
+                vllm.SamplingParams(temperature=0, max_tokens=128, ignore_eos=True),
+                request_id=f"busy-{name}",
+                lora_request=models.lora_requests[name],
+                data_parallel_rank=rank,
+            )
+
+        async def finish(stream):
+            final = None
+            async for output in stream:
+                final = output
+            assert final is not None and final.finished
+            result = final.outputs[0]
+            assert result.finish_reason == "length"
+            assert _output_matches(result.text.strip(), EXPECTED_LORA_OUTPUT[0])
+            print(f"{final.request_id} completed with {len(result.token_ids)} tokens")
+
+        assert isinstance(await load("b"), str)
+        full = await load("c")
+        assert (
+            isinstance(full, ErrorResponse) and "slots are full" in full.error.message
+        )
+        await check_adapters("a", "b")
+
+        unload = UnloadLoRAAdapterRequest(lora_name="a")
+        a = generate("a", 1)
+        assert not (await anext(a)).finished
+        busy = await models.unload_lora_adapter(unload)
+        assert isinstance(busy, ErrorResponse) and busy.error.code == 400
+        assert "in use" in busy.error.message
+        await finish(a)
+
+        b = generate("b", 0)
+        assert not (await anext(b)).finished
+        assert isinstance(await models.unload_lora_adapter(unload), str)
+        assert not (await anext(b)).finished
+        await check_adapters("b")
+        assert isinstance(await load("c"), str)
+        await check_adapters("b", "c")
+        await finish(b)
+
+        for name in ("b", "c"):
+            for rank in (1, 0):
+                outputs = await _generate_on_rank(
+                    engine, f"{name}-{rank}", rank, models.lora_requests[name]
+                )
+                _check(outputs, EXPECTED_LORA_OUTPUT)
+    finally:
+        engine.shutdown()
+
+
+@multi_gpu_test(num_gpus=2)
+def test_olmoe_dp_lora_unload(olmoe_lora_files, monkeypatch):
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
+    asyncio.run(_run_dp2_lora_unload(olmoe_lora_files))

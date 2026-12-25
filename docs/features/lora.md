@@ -583,11 +583,13 @@ These restrictions apply to MoE models with data parallel size greater than one,
 
 MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load balancing. External/hybrid load balancing and the synchronous `LLM` engine (offline SPMD, including `external_launcher`) are not supported.
 
-Set `--max-cpu-loras` equal to `--max-loras` (the default). Each adapter occupies the same GPU slot on all ranks until restart. Preloaded and dynamically loaded adapters share the `--max-loras` limit.
+Set `--max-cpu-loras` equal to `--max-loras` (the default). Each adapter occupies the same GPU slot on all ranks until you unload it or restart the engine. Preloaded and dynamically loaded adapters share the `--max-loras` limit.
 
 `vllm serve` preloads adapters from `--lora-modules` or `default_mm_loras` in the same order on all ranks. A failed preload prevents startup.
 
-To add adapters under new names at runtime, use the Python frontend with `--api-server-count 1` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`.
+To load new adapters or unload idle adapters at runtime, use the Python frontend with `--api-server-count 1` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`. In-place replacement is unsupported.
+
+`POST /v1/unload_lora_adapter` frees the slot on all ranks. If any request still uses the adapter, including queued or paused requests, the server returns HTTP 400 (`in use`). Retry after those requests finish. If the server is waiting for the engine to confirm a cancellation, it returns HTTP 503. Retry shortly.
 
 In a standalone Python `AsyncLLM` instance without a startup adapter list, passing a `LoRARequest` automatically loads the adapter on all DP ranks before inference. The same capacity limit applies, and adapter IDs cannot be reassigned. Unloading and in-place replacement are not supported.
 

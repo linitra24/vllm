@@ -36,6 +36,7 @@ from vllm.exceptions import (
     MaxQueuedTokensError,
     ProfilerAlreadyActiveError,
     QueueOverflowError,
+    RetryableRequestError,
     VLLMClientError,
     VLLMValidationError,
 )
@@ -65,7 +66,7 @@ from vllm.v1.engine import (
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
-from vllm.v1.engine.core_client import EngineCoreClient
+from vllm.v1.engine.core_client import DPLBAsyncMPClient, EngineCoreClient
 from vllm.v1.engine.exceptions import (
     EngineDeadError,
     EngineGenerateError,
@@ -93,6 +94,20 @@ from vllm.v1.metrics.stats import IterationStats
 logger = init_logger(__name__)
 
 _STAGING_POLL_INTERVAL_S = 0.5
+
+
+def _check_lora_idle(
+    processor: OutputProcessor, reqs_in_flight: Iterable[str], lora_id: int
+) -> None:
+    states = processor.request_states
+    if any(
+        s.lora_request is not None and s.lora_request.lora_int_id == lora_id
+        for s in states.values()
+    ):
+        raise VLLMValidationError(f"LoRA adapter {lora_id} is in use. Retry later.")
+    # abort() drops the local state before the engine confirms completion.
+    if any(req_id not in states for req_id in reqs_in_flight):
+        raise RetryableRequestError("Waiting for request completion. Retry later.")
 
 
 class InputStreamError(Exception):
@@ -218,7 +233,16 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
+        check_idle = None
+        if usage_context == UsageContext.OPENAI_API_SERVER and isinstance(
+            self.engine_core, DPLBAsyncMPClient
+        ):
+            check_idle = partial(
+                _check_lora_idle, self.output_processor, self.engine_core.reqs_in_flight
+            )
+        self._dp_lora_manager = create_dp_lora_manager(
+            vllm_config, self.engine_core, check_idle
+        )
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -718,6 +742,9 @@ class AsyncLLM(EngineClient):
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
+                    # The adapter may have been unloaded while awaiting the first chunk.
+                    if not any_added and req.lora_request is not None:
+                        await self._dp_lora_manager.ensure_loaded(req.lora_request)
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True
             except (asyncio.CancelledError, GeneratorExit):
