@@ -204,8 +204,8 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
-async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
-    engine = AsyncLLM.from_engine_args(
+def _dp_engine(ep: bool) -> AsyncLLM:
+    return AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             MODEL_PATH,
             max_model_len=1024,
@@ -216,6 +216,10 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             enable_expert_parallel=ep,
         )
     )
+
+
+async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
+    engine = _dp_engine(ep)
     try:
         lora = LoRARequest("1", 1, lora_path)
         # Rank 0 must apply the adapter even before it receives any requests.
@@ -237,3 +241,39 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
 def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
     """LoRA must work when the other DP rank is idle or serving base requests."""
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
+
+
+@multi_gpu_test(num_gpus=2)
+def test_cancel_dp_lora_update_during_pause(olmoe_lora_files):
+    """Cancelling while a rank drains must leave the old adapter serving."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
+        asyncio.run(_cancel_during_pause(olmoe_lora_files))
+
+
+async def _cancel_during_pause(lora_path: str) -> None:
+    engine = _dp_engine(ep=False)
+    try:
+        lora = LoRARequest("policy", 1, lora_path)
+        assert await engine.add_lora(lora)
+        queue = await engine.add_request(
+            request_id="running",
+            prompt=PROMPTS[0],
+            params=vllm.SamplingParams(temperature=0, max_tokens=128, ignore_eos=True),
+            lora_request=lora,
+            data_parallel_rank=0,
+        )
+        async with asyncio.timeout(60):
+            assert not (await queue.get()).finished
+            update = LoRARequest("policy", 1, "unused", load_inplace=True)
+            task = asyncio.create_task(engine.add_lora(update))
+            while not await engine.is_paused():
+                assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not await engine.is_paused()
+            outputs = await _generate_on_rank(engine, "after", 1, lora)
+            _check(outputs, EXPECTED_LORA_OUTPUT)
+    finally:
+        engine.shutdown()

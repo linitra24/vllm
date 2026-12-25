@@ -218,7 +218,9 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
+        self._dp_lora_manager = create_dp_lora_manager(
+            vllm_config, self.engine_core, self.output_processor.has_lora_requests
+        )
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -676,7 +678,6 @@ class AsyncLLM(EngineClient):
             params=sampling_params,
             **inputs,  # type: ignore[arg-type]
         )
-        await self._dp_lora_manager.ensure_loaded(final_req.lora_request)
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
@@ -718,6 +719,8 @@ class AsyncLLM(EngineClient):
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
+                    if not any_added:
+                        await self._dp_lora_manager.ensure_loaded(req.lora_request)
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True
             except (asyncio.CancelledError, GeneratorExit):
@@ -1088,6 +1091,7 @@ class AsyncLLM(EngineClient):
 
     async def resume_generation(self) -> None:
         """Resume generation after `pause_generation`."""
+        self._dp_lora_manager.check_not_updating()
         await self.engine_core.resume_scheduler_async()
 
     async def is_paused(self) -> bool:
@@ -1360,6 +1364,7 @@ class AsyncLLM(EngineClient):
             self.logger_manager.record_sleep_state(1, 0)
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
+        self._dp_lora_manager.check_not_updating()
         fully_awake = await self.engine_core.wake_up_async(tags)
 
         if self.logger_manager is not None and fully_awake:

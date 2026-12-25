@@ -579,30 +579,50 @@ Enabling `lm_head` LoRA through either option disables prompt scoring for the de
 
 ### Data Parallel Compatibility
 
-These restrictions apply to MoE models with data parallel size greater than
-one, with or without expert parallelism. Dense models and single-DP-rank
-deployments retain the usual LoRA behavior.
+These restrictions apply to MoE models with data parallel size greater than one, with or without expert parallelism.
+Dense models and single-DP-rank deployments retain the usual LoRA behavior.
 
-MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load
-balancing. External/hybrid load balancing and the synchronous `LLM` engine
-(offline SPMD, including `external_launcher`) are not supported.
+MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load balancing.
+External/hybrid load balancing and the synchronous `LLM` engine (offline SPMD, including `external_launcher`) are not supported.
 
-LoRA also requires `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0` (the default) and
-`--max-cpu-loras` equal to `--max-loras`. All adapters must remain resident
-in the same GPU slots across ranks, and the number of registered adapters
-cannot exceed `--max-loras`.
+Set `--max-cpu-loras` equal to `--max-loras` (the default).
+All ranks use the same slot layout.
+Up to `--max-loras` adapters can be resident at once.
+vLLM does not evict adapters to make room for new ones.
 
-Declare all adapters using `--lora-modules` or `default_mm_loras`, with no
-more adapters in total than `--max-loras`. Before serving requests, every API
-process preloads the same adapter list in the same order, waiting for all DP
-ranks to finish each adapter before loading the next one. A failed preload
-prevents startup.
+By default, declare all HTTP adapters using `--lora-modules` or `default_mm_loras`.
+Before serving requests, every API process preloads the same adapter list in the same order, waiting for all DP ranks to finish each adapter before loading the next one.
+A failed preload prevents startup.
 
-HTTP inference requests may only use adapters preloaded at startup. In a
-standalone Python `AsyncLLM` instance without a startup adapter list, passing a
-`LoRARequest` automatically loads the adapter on all DP ranks before inference.
-The same capacity limit applies, and adapter IDs cannot be reassigned. Unloading
-and in-place replacement are not supported.
+With runtime updates disabled, a standalone Python `AsyncLLM` instance can load an adapter on all ranks by passing a `LoRARequest` to inference.
+Adapters cannot be unloaded or replaced in this mode.
+
+With `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`, pass `--api-server-count 1` to `vllm serve` to use a single Python API server.
+Use [in-place reloading](#in-place-lora-reloading) to load an adapter for the first time or update it by name.
+Updates reuse the adapter ID even at full capacity.
+Call `/v1/unload_lora_adapter` to free a slot on every rank.
+With `AsyncLLM`, use `add_lora` before inference and `remove_lora` to unload an adapter.
+
+vLLM rejects updates and removals if generation is already paused.
+Wait for the operation to finish before pausing, sleeping, or checkpointing the engine.
+If a request is still streaming input to the adapter, retry the update after the input stream closes.
+To unload an adapter, wait for all its running and queued requests to finish.
+During replacement or removal, new inference requests receive HTTP 503.
+
+An in-place update lets running requests finish with the old weights unless they are preempted.
+Queued and preempted requests use the new weights when scheduled after the update.
+Preempted requests keep the tokens already generated, so a single response can span both versions.
+
+Updates and removals leave the prefix and encoder caches intact.
+The LoRA portion of the prefix cache key uses the adapter name and path.
+Replacing weights at the same path can cause new requests to reuse KV computed with the old weights, even after unloading and reloading the adapter.
+Queued and preempted requests retain their original cache keys and may reuse old KV even if the path changes.
+To avoid stale cache hits, wait for all requests using the adapter to finish and use a distinct path for each version.
+
+If you cancel an `AsyncLLM` update or removal while requests are draining, vLLM waits for all ranks to pause.
+It resumes with the old weights before propagating the cancellation.
+If vLLM cannot confirm that all ranks paused, completed the change, or resumed scheduling, it shuts down the engine.
+Restart the service before sending more requests.
 
 ### EPLB Compatibility
 
