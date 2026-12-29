@@ -5,6 +5,7 @@
 import asyncio
 import shutil
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 import torch
@@ -191,6 +192,7 @@ async def _generate_on_rank(
     tag: str,
     dp_rank: int,
     lora_request: LoRARequest | None,
+    prompts: Sequence[str] = PROMPTS,
 ) -> list[str]:
     async def one(i: int, prompt: str) -> str:
         final = None
@@ -205,7 +207,7 @@ async def _generate_on_rank(
         assert final is not None
         return final.outputs[0].text.strip()
 
-    return await asyncio.gather(*(one(i, p) for i, p in enumerate(PROMPTS)))
+    return await asyncio.gather(*(one(i, p) for i, p in enumerate(prompts)))
 
 
 def _check(outputs: list[str], expected: list) -> None:
@@ -214,14 +216,42 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
-async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
+async def _check_dp_lora_updates(
+    engine: AsyncLLM, path: str, tmp_path: Path
+) -> LoRARequest:
+    updated = tmp_path / "adapter"
+    shutil.copytree(path, updated)
     models = OpenAIServingModels(
         engine,
         [BaseModelPath(name=MODEL_PATH, model_path=MODEL_PATH)],
-        lora_modules=[LoRAModulePath(name=name, path=path) for name in ("a", "b")],
+        lora_modules=[LoRAModulePath(name="a", path=str(updated))],
     )
     await models.init_static_loras()
+
+    async def load(name: str, source: str):
+        return await models.load_lora_adapter(
+            LoadLoRAAdapterRequest(lora_name=name, lora_path=source, load_inplace=True)
+        )
+
+    async def check_replacement(old: LoRARequest):
+        assert isinstance(await load(old.lora_name, str(updated)), str)
+        new = models.lora_requests[old.lora_name]
+        assert new.lora_int_id == old.lora_int_id and not new.load_inplace
+        return new
+
+    async def check_zero_weights(adapter: LoRARequest):
+        for rank in range(2):
+            outputs = await _generate_on_rank(
+                engine, f"zero-{adapter.lora_name}-{rank}", rank, adapter, PROMPTS[:1]
+            )
+            _check(outputs, EXPECTED_BASE_MODEL_OUTPUT)
+
+    assert isinstance(await load("b", path), str)
     a, b = models.lora_requests["a"], models.lora_requests["b"]
+    # Overwrite A's checkpoint without changing its identity.
+    weights_path = updated / "adapter_model.safetensors"
+    weights = load_file(str(weights_path))
+    save_file({k: torch.zeros_like(v) for k, v in weights.items()}, str(weights_path))
 
     # Keep B's session open even if generation finishes before the unload checks.
     finish_input = asyncio.Event()
@@ -243,6 +273,12 @@ async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
     assert isinstance(busy, ErrorResponse) and busy.error.code == 400
     assert "in use" in busy.error.message
 
+    busy = await load("b", str(updated))
+    assert isinstance(busy, ErrorResponse) and "in use" in busy.error.message
+    await check_zero_weights(await check_replacement(a))
+    full = await load("c", path)
+    assert isinstance(full, ErrorResponse) and "slots are full" in full.error.message
+
     removed = await models.unload_lora_adapter(UnloadLoRAAdapterRequest(lora_name="a"))
     assert isinstance(removed, str)
     ranks = await engine.engine_core.call_utility_all_async("list_loras")
@@ -252,10 +288,30 @@ async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
             "stale", PROMPTS[0], vllm.SamplingParams(), lora_request=a
         )
 
+    # B can move into A's old slot while its requests are frozen.
+    await engine.pause_generation(mode="keep", clear_cache=False)
+    queued = await engine.add_request(
+        "queued",
+        PROMPTS[0],
+        vllm.SamplingParams(max_tokens=1, temperature=0),
+        lora_request=b,
+        data_parallel_rank=0,
+    )
+    busy = await models.unload_lora_adapter(UnloadLoRAAdapterRequest(lora_name="b"))
+    assert isinstance(busy, ErrorResponse) and "in use" in busy.error.message
+    new_b = await check_replacement(b)
+    assert await engine.is_paused()
+    with pytest.raises(VLLMValidationError, match="not available"):
+        await engine.add_request(
+            "old-path", PROMPTS[0], vllm.SamplingParams(), lora_request=b
+        )
+    await engine.resume_generation()
+    assert (await queued.get()).finished
     finish_input.set()
     async for output in stream:
         last = output
     assert last.outputs[0].finish_reason == "length"
+    await check_zero_weights(new_b)
 
     loaded = await models.load_lora_adapter(
         LoadLoRAAdapterRequest(lora_name="c", lora_path=path)
@@ -264,7 +320,7 @@ async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
     return models.lora_requests["c"]
 
 
-async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
+async def _run_dp2_ep(lora_path: str, ep: bool, runtime: bool, tmp_path: Path) -> None:
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             MODEL_PATH,
@@ -274,16 +330,16 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             hf_overrides={"head_dtype": "float32"},
             data_parallel_size=2,
             enable_expert_parallel=ep,
-            max_loras=2 if ep else 1,
+            max_loras=2 if runtime else 1,
+            enable_prefix_caching=False if runtime else None,
         ),
         usage_context=UsageContext.OPENAI_API_SERVER
-        if ep
+        if runtime
         else UsageContext.ENGINE_CONTEXT,
     )
     try:
-        # Exercise runtime slot reuse with EP and standalone lazy loading without it.
-        if ep:
-            lora = await _check_dp_lora_unload(engine, lora_path)
+        if runtime:
+            lora = await _check_dp_lora_updates(engine, lora_path, tmp_path)
         else:
             lora = LoRARequest("1", 1, lora_path)
         # Rank 0 must apply the adapter even before it receives any requests.
@@ -300,9 +356,9 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
         engine.shutdown()
 
 
-@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("ep,runtime", [(False, False), (True, True), (False, True)])
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep, monkeypatch):
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep, runtime, tmp_path, monkeypatch):
     """LoRA must work when the other DP rank is idle or serving base requests."""
-    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1" if ep else "0")
-    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1" if runtime else "0")
+    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep, runtime, tmp_path))

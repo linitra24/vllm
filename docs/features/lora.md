@@ -301,7 +301,7 @@ curl -X POST http://localhost:8000/v1/load_lora_adapter \
 
 Generation requests still select the adapter by name only. Offline, set `lora_version` on the `LoRARequest` passed to both `add_lora` and later generation requests.
 
-Finish or abort the adapter's in-flight requests before replacing its weights: `lora_version` does not recompute their KV. The SageMaker `/adapters` endpoint does not support `lora_version`.
+Finish or abort the adapter's in-flight requests before replacing its weights unless you are using the [MoE data-parallel pause workflow](#data-parallel-compatibility). Changing `lora_version` does not recompute their KV. The SageMaker `/adapters` endpoint does not support `lora_version`.
 
 ## New format for `--lora-modules`
 
@@ -600,13 +600,19 @@ These restrictions apply to MoE models with data parallel size greater than one,
 
 MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load balancing. External/hybrid load balancing and the synchronous `LLM` engine (offline SPMD, including `external_launcher`) are not supported.
 
-Set `--max-cpu-loras` equal to `--max-loras` (the default). Each adapter occupies the same GPU slot on all ranks until you unload it or restart the engine. Preloaded and dynamically loaded adapters share the `--max-loras` limit.
+Set `--max-cpu-loras` equal to `--max-loras` (the default). Each adapter stays resident with a consistent slot assignment across ranks. Preloaded and dynamically loaded adapters share the `--max-loras` limit.
 
 `vllm serve` preloads adapters from `--lora-modules` or `default_mm_loras` in the same order on all ranks. A failed preload prevents startup.
 
-To load new adapters or unload idle adapters at runtime, use the Python frontend with `--api-server-count 1` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`. In-place replacement is unsupported.
+To load, replace or unload adapters at runtime, use the Python frontend with `--api-server-count 1` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`.
 
-`POST /v1/unload_lora_adapter` frees the slot on all ranks. If any request still uses the adapter, including queued or paused requests, the server returns HTTP 400 (`in use`). Retry after those requests finish. If the server is waiting for the engine to confirm a cancellation, it returns HTTP 503. Retry shortly.
+Use [`POST /v1/load_lora_adapter`](#in-place-lora-reloading) with `load_inplace=true` to reload an idle adapter while other adapters or the base model serve requests. The first load requires a free slot. A replacement keeps the adapter's ID and works at full capacity, even when the path is unchanged. Make the same complete checkpoint available to all ranks and keep it unchanged until the load finishes.
+
+If the adapter has running or queued requests, the server rejects replacement with HTTP 400. To keep those requests, first wait for `pause_generation(mode="keep")` to complete on all ranks. Load the replacement, then explicitly call `resume_generation()` only after the load succeeds. If a replacement may have left different weights on different ranks, restart the engine. Kept requests cannot resume after such a failure.
+
+A kept request can use different weights before and after the pause. Reloading does not rewrite its cache key or recompute its KV. Choose `clear_cache` when pausing according to your cache policy and set a new `lora_version` for subsequent requests when reusing a path.
+
+`POST /v1/unload_lora_adapter` frees the slot on all ranks. If any request still uses the adapter, including queued or paused requests, the server returns HTTP 400 (`in use`). Retry after those requests finish. If the server is waiting for the engine to confirm a cancellation, both unloading and replacing an idle adapter can return HTTP 503. Retry shortly.
 
 In a standalone Python `AsyncLLM` instance without a startup adapter list, passing a `LoRARequest` automatically loads the adapter on all DP ranks before inference. The same capacity limit applies, and adapter IDs cannot be reassigned. Unloading and in-place replacement are not supported.
 

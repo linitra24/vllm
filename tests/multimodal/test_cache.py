@@ -16,6 +16,7 @@ from PIL import Image
 from vllm import PoolingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.lora.dp_manager import DPLoRAManager
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import (
     BaseMultiModalReceiverCache,
@@ -1146,7 +1147,11 @@ async def test_keep_pause_keeps_shm_handles_of_queued_requests():
     renderer = renderer_from_config(vllm_config)
     receiver_cache = ShmObjectStoreReceiverCache(vllm_config, mp.Lock())
     engine_core = SimpleNamespace(pause_generation_async=AsyncMock())
-    engine = SimpleNamespace(renderer=renderer, engine_core=engine_core)
+    engine = SimpleNamespace(
+        renderer=renderer,
+        engine_core=engine_core,
+        _dp_lora_manager=DPLoRAManager(engine_core),
+    )
     mm_hash = "image_A"
     item = MultiModalKwargsItem.dummy(1024)
 
