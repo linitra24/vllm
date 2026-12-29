@@ -1086,18 +1086,20 @@ class AsyncLLM(EngineClient):
         """
         if clear_cache and mode != "keep":
             await self.renderer.clear_mm_cache_async()
-        async with self._dp_lora_manager.scheduling_change(keep=mode == "keep"):
-            await self.engine_core.pause_generation_async(
-                mode=mode, clear_cache=clear_cache
-            )
-            # Let the output handler deliver final outputs before returning.
-            # The pause RPC itself guarantees device synchronization.
-            await asyncio.sleep(0.02)
+        await self.engine_core.pause_generation_async(
+            mode=mode, clear_cache=clear_cache
+        )
+        # Small sleep to help ensure that final outputs from any in-flight requests are
+        # returned prior to this method returning. These outputs come out of the engine
+        # prior to the wait-for-idle completion event, but involve additional async
+        # tasks in output processing.
+        # Note that this is not required for correctness, just more intuitive ordering
+        # of events from caller's pov.
+        await asyncio.sleep(0.02)
 
     async def resume_generation(self) -> None:
         """Resume generation after `pause_generation`."""
-        async with self._dp_lora_manager.scheduling_change():
-            await self.engine_core.resume_scheduler_async()
+        await self.engine_core.resume_scheduler_async()
 
     async def is_paused(self) -> bool:
         """Return whether the engine is currently paused."""
@@ -1356,8 +1358,7 @@ class AsyncLLM(EngineClient):
     ) -> None:
         if level >= 1:
             await self.renderer.clear_mm_cache_async()
-        async with self._dp_lora_manager.scheduling_change():
-            await self.engine_core.sleep_async(level, mode, reset_connector)
+        await self.engine_core.sleep_async(level, mode, reset_connector)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, level)
@@ -1370,8 +1371,7 @@ class AsyncLLM(EngineClient):
             self.logger_manager.record_sleep_state(1, 0)
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
-        async with self._dp_lora_manager.scheduling_change():
-            fully_awake = await self.engine_core.wake_up_async(tags)
+        fully_awake = await self.engine_core.wake_up_async(tags)
 
         if self.logger_manager is not None and fully_awake:
             self.logger_manager.record_sleep_state(0, 0)
@@ -1381,18 +1381,14 @@ class AsyncLLM(EngineClient):
     async def checkpoint_prepare(
         self, mode: PauseMode = "wait", release_weights: bool = False
     ) -> str | None:
-        async with self._dp_lora_manager.scheduling_change():
-            refusal = await self.engine_core.checkpoint_prepare_async(
-                mode, release_weights
-            )
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()
         return refusal
 
     async def checkpoint_restore(self) -> None:
-        async with self._dp_lora_manager.scheduling_change():
-            await self.engine_core.checkpoint_restore_async()
+        await self.engine_core.checkpoint_restore_async()
 
     async def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
         return await self.engine_core.checkpoint_state_async()

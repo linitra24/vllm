@@ -239,12 +239,12 @@ async def _check_dp_lora_updates(
         assert new.lora_int_id == old.lora_int_id and not new.load_inplace
         return new
 
-    async def check_zero_weights(adapter: LoRARequest):
+    async def check_weights(adapter: LoRARequest, expected: list):
         for rank in range(2):
             outputs = await _generate_on_rank(
-                engine, f"zero-{adapter.lora_name}-{rank}", rank, adapter, PROMPTS[:1]
+                engine, f"{adapter.lora_name}-{rank}", rank, adapter, PROMPTS[:1]
             )
-            _check(outputs, EXPECTED_BASE_MODEL_OUTPUT)
+            _check(outputs, expected)
 
     assert isinstance(await load("b", path), str)
     a, b = models.lora_requests["a"], models.lora_requests["b"]
@@ -275,7 +275,7 @@ async def _check_dp_lora_updates(
 
     busy = await load("b", str(updated))
     assert isinstance(busy, ErrorResponse) and "in use" in busy.error.message
-    await check_zero_weights(await check_replacement(a))
+    await check_weights(await check_replacement(a), EXPECTED_BASE_MODEL_OUTPUT)
     full = await load("c", path)
     assert isinstance(full, ErrorResponse) and "slots are full" in full.error.message
 
@@ -311,7 +311,9 @@ async def _check_dp_lora_updates(
     async for output in stream:
         last = output
     assert last.outputs[0].finish_reason == "length"
-    await check_zero_weights(new_b)
+    await check_weights(new_b, EXPECTED_BASE_MODEL_OUTPUT)
+    shutil.copyfile(Path(path) / weights_path.name, weights_path)
+    await check_weights(await check_replacement(new_b), EXPECTED_LORA_OUTPUT)
 
     loaded = await models.load_lora_adapter(
         LoadLoRAAdapterRequest(lora_name="c", lora_path=path)

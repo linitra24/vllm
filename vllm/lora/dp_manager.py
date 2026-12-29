@@ -53,11 +53,26 @@ class DPLoRAManager:
     async def ensure_loaded(self, request: LoRARequest | None) -> None:
         pass
 
+
+class _UpdateGuard:
+    """Exclude scheduling changes while a replacement uses a completed pause."""
+
+    def __init__(self) -> None:
+        self.updates = asyncio.Lock()
+        self.scheduling = asyncio.Lock()
+        self.resume_blocked = False
+
     @asynccontextmanager
-    async def scheduling_change(
-        self, *, keep: bool = False
-    ) -> AsyncGenerator[None, None]:
-        yield
+    async def scheduling_change(self) -> AsyncGenerator[None, None]:
+        # Wait for the writer, but allow idle updates during a long drain.
+        async with self.scheduling:
+            async with self.updates:
+                if self.resume_blocked:
+                    raise VLLMServerError(
+                        "Cannot resume after a failed LoRA replacement. "
+                        "Restart the engine."
+                    )
+            yield
 
 
 class StaticDPLoRAManager(DPLoRAManager):
@@ -69,36 +84,23 @@ class StaticDPLoRAManager(DPLoRAManager):
         capacity: int,
         request_states: Mapping[str, "RequestState"] | None = None,
     ) -> None:
+        from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
         super().__init__(client)
         self._capacity = capacity
-        self._request_states = request_states
         self._adapters: dict[int, tuple[str, str, bool]] = {}
         self._updating_id: int | None = None
-        self._lock = asyncio.Lock()
-        self._keep_paused = False
-        self._scheduling_lock = asyncio.Lock()
+        self._guard = _UpdateGuard()
+        if isinstance(client, DPLBAsyncMPClient) and request_states is not None:
+            self._request_states = request_states
+            self._reqs_in_flight = client.reqs_in_flight
+            client._scheduling_guard = self._guard.scheduling_change
+        else:
+            self._request_states = None
 
     @staticmethod
     def _identity(request: LoRARequest) -> tuple[str, str, bool]:
         return request.lora_name, request.lora_path, request.is_3d_lora_weight
-
-    @asynccontextmanager
-    async def scheduling_change(
-        self, *, keep: bool = False
-    ) -> AsyncGenerator[None, None]:
-        if self._request_states is None:
-            yield
-            return
-        # Serialize scheduling RPCs without blocking idle updates during a drain.
-        async with self._scheduling_lock:
-            async with self._lock:
-                # Kept requests have already passed ensure_loaded().
-                if self._keep_paused:
-                    self._check_can_update()
-                self._keep_paused = False
-            yield
-            async with self._lock:
-                self._keep_paused = keep and self._updating_id is None
 
     def _check_can_update(self) -> None:
         # A leftover ID means the previous update may have left ranks out of sync.
@@ -133,7 +135,7 @@ class StaticDPLoRAManager(DPLoRAManager):
             )
         adapter_id = request.lora_int_id
         identity = self._identity(request)
-        async with self._lock:
+        async with self._guard.updates:
             self._check_can_update()
             existing = self._adapters.get(adapter_id)
             if existing is not None:
@@ -143,14 +145,21 @@ class StaticDPLoRAManager(DPLoRAManager):
                     raise VLLMValidationError(
                         f"Data-parallel LoRA adapter ID {adapter_id} is already in use."
                     )
-                if not self._keep_paused:
+                try:
                     self._check_idle(adapter_id)
+                except (VLLMValidationError, RetryableRequestError):
+                    if self._guard.scheduling.locked() or not all(
+                        await self._client.call_utility_all_async("_is_keep_paused")
+                    ):
+                        raise
             elif len(self._adapters) >= self._capacity:
                 raise VLLMValidationError(
                     "Data-parallel LoRA GPU slots are full "
                     f"(max_loras={self._capacity})."
                 )
             self._updating_id = adapter_id
+            # Kept requests have already passed ensure_loaded().
+            self._guard.resume_blocked = existing is not None
             task = asyncio.create_task(self._client.add_lora_async(request))
             cancelled = False
             # Finish the update under the lock even if the caller disconnects.
@@ -178,6 +187,7 @@ class StaticDPLoRAManager(DPLoRAManager):
                 ) from e
             self._adapters[adapter_id] = identity
             self._updating_id = None
+            self._guard.resume_blocked = False
             if cancelled:
                 raise asyncio.CancelledError
             return True
@@ -186,7 +196,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         return await asyncio.shield(self._remove_lora(lora_id))
 
     async def _remove_lora(self, lora_id: int) -> bool:
-        async with self._lock:
+        async with self._guard.updates:
             self._check_can_update()
             if lora_id not in self._adapters:
                 raise VLLMValidationError(f"LoRA adapter {lora_id} is not loaded.")
@@ -209,10 +219,8 @@ class StaticDPLoRAManager(DPLoRAManager):
             return True
 
     def _check_idle(self, lora_id: int) -> None:
-        from vllm.v1.engine.core_client import DPLBAsyncMPClient
-
         states = self._request_states
-        if states is None or not isinstance(self._client, DPLBAsyncMPClient):
+        if states is None:
             raise VLLMValidationError(
                 "Data-parallel LoRA adapters cannot be unloaded. Restart the "
                 "engine to release adapter slots."
@@ -223,7 +231,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         ):
             raise VLLMValidationError(f"LoRA adapter {lora_id} is in use. Retry later.")
         # abort() drops the local state before the engine confirms completion.
-        if any(rid not in states for rid in self._client.reqs_in_flight):
+        if any(rid not in states for rid in self._reqs_in_flight):
             raise RetryableRequestError("Waiting for request completion. Retry later.")
 
 
