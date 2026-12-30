@@ -2846,6 +2846,16 @@ class DPEngineCoreProc(EngineCoreProc):
 
         return False
 
+    def _is_keep_paused(self) -> bool:
+        return (
+            self.scheduler.pause_state == PauseState.PAUSED_ALL
+            and self.ignore_start_dp_wave
+            and not self.has_work()
+            and not self._idle_state_callbacks
+            and self._checkpoint_state == CheckpointState.RUNNING
+            and not self.model_executor.is_sleeping
+        )
+
     def add_request(self, request: Request, request_wave: int = 0):
         super().add_request(request, request_wave)
         if self.has_coordinator:

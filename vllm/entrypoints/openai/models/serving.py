@@ -3,7 +3,9 @@
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Coroutine
 from http import HTTPStatus
+from typing import Any, TypeVar
 
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
@@ -19,7 +21,11 @@ from vllm.entrypoints.serve.lora.protocol import (
     LoadLoRAAdapterRequest,
     UnloadLoRAAdapterRequest,
 )
-from vllm.exceptions import LoRAAdapterNotFoundError, VLLMValidationError
+from vllm.exceptions import (
+    LoRAAdapterNotFoundError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.logger import init_logger
 from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
@@ -27,6 +33,7 @@ from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
 
 logger = init_logger(__name__)
+_T = TypeVar("_T")
 
 
 class OpenAIModelRegistry:
@@ -128,7 +135,7 @@ class OpenAIServingModels:
                 LoRAResolverRegistry.get_resolver(lora_resolver_name)
             )
         self.lora_resolver_lock: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._resolver_tasks: set[asyncio.Task] = set()
+        self._lora_tasks: set[asyncio.Task] = set()
 
         self.model_config = self.engine_client.model_config
         self.renderer = self.engine_client.renderer
@@ -177,8 +184,25 @@ class OpenAIServingModels:
         model_list.data.extend(lora_cards)
         return model_list
 
+    async def _run_lora_update(self, update: Coroutine[Any, Any, _T]) -> _T:
+        if not self._use_static_dp_lora:
+            return await update
+
+        # A disconnect must not separate a DP update from its registration.
+        task = asyncio.create_task(update)
+        self._lora_tasks.add(task)
+        task.add_done_callback(self._lora_tasks.discard)
+        return await asyncio.shield(task)
+
     async def load_lora_adapter(
         self, request: LoadLoRAAdapterRequest, base_model_name: str | None = None
+    ) -> ErrorResponse | str:
+        return await self._run_lora_update(
+            self._load_lora_adapter(request, base_model_name)
+        )
+
+    async def _load_lora_adapter(
+        self, request: LoadLoRAAdapterRequest, base_model_name: str | None
     ) -> ErrorResponse | str:
         lora_name = request.lora_name
 
@@ -221,7 +245,9 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
-                if self._use_static_dp_lora and isinstance(e, VLLMValidationError):
+                if self._use_static_dp_lora and isinstance(
+                    e, (VLLMValidationError, RetryableRequestError)
+                ):
                     return create_error_response(e)
                 return create_error_response(
                     message=str(e),
@@ -253,6 +279,11 @@ class OpenAIServingModels:
             return f"Success: LoRA adapter '{lora_name}' added successfully."
 
     async def unload_lora_adapter(
+        self, request: UnloadLoRAAdapterRequest
+    ) -> ErrorResponse | str:
+        return await self._run_lora_update(self._unload_lora_adapter(request))
+
+    async def _unload_lora_adapter(
         self, request: UnloadLoRAAdapterRequest
     ) -> ErrorResponse | str:
         lora_name = request.lora_name
@@ -342,14 +373,7 @@ class OpenAIServingModels:
             ErrorResponse (400) if adapter(s) are found but none load.
 
         """
-        if not self._use_static_dp_lora:
-            return await self._resolve_lora(lora_name)
-
-        # A disconnect must not separate the DP load from its registration.
-        task = asyncio.create_task(self._resolve_lora(lora_name))
-        self._resolver_tasks.add(task)
-        task.add_done_callback(self._resolver_tasks.discard)
-        return await asyncio.shield(task)
+        return await self._run_lora_update(self._resolve_lora(lora_name))
 
     async def _resolve_lora(self, lora_name: str) -> LoRARequest | ErrorResponse:
         async with self.lora_resolver_lock[lora_name]:

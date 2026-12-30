@@ -62,20 +62,27 @@ class StaticDPLoRAManager(DPLoRAManager):
         capacity: int,
         request_states: Mapping[str, "RequestState"] | None = None,
     ) -> None:
+        from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
         super().__init__(client)
         self._capacity = capacity
-        self._request_states = request_states
-        self._adapters: dict[int, tuple[str, str, bool]] = {}
+        self._adapters: dict[int, tuple[str, str, bool, str | None]] = {}
         self._updating_id: int | None = None
         self._lock = asyncio.Lock()
+        if isinstance(client, DPLBAsyncMPClient) and request_states is not None:
+            self._request_states = request_states
+            self._reqs_in_flight = client.reqs_in_flight
+        else:
+            self._request_states = None
 
     @staticmethod
-    def _identity(request: LoRARequest) -> tuple[str, str, bool]:
-        if request.load_inplace:
-            raise VLLMValidationError(
-                "Data-parallel LoRA does not support load_inplace."
-            )
-        return request.lora_name, request.lora_path, request.is_3d_lora_weight
+    def _identity(request: LoRARequest) -> tuple[str, str, bool, str | None]:
+        return (
+            request.lora_name,
+            request.lora_path,
+            request.is_3d_lora_weight,
+            request.lora_version,
+        )
 
     def _check_can_update(self) -> None:
         # A leftover ID means the previous update may have left ranks out of sync.
@@ -87,6 +94,10 @@ class StaticDPLoRAManager(DPLoRAManager):
     async def ensure_loaded(self, request: LoRARequest | None) -> None:
         if request is None:
             return
+        if request.load_inplace:
+            raise VLLMValidationError(
+                "load_inplace is not supported on generation requests."
+            )
         adapter_id = request.lora_int_id
         if (
             self._adapters.get(adapter_id) == self._identity(request)
@@ -96,24 +107,38 @@ class StaticDPLoRAManager(DPLoRAManager):
         # A request can outlive its registration while being tokenized.
         if self._request_states is not None:
             raise VLLMValidationError(f"LoRA adapter {adapter_id} is not available.")
-        await self.add_lora(request)
+        # Standalone generation can be cancelled during its implicit load.
+        await asyncio.shield(self.add_lora(request))
 
     async def add_lora(self, request: LoRARequest) -> bool:
-        return await asyncio.shield(self._add_lora(request))
-
-    async def _add_lora(self, request: LoRARequest) -> bool:
+        if request.load_inplace and self._request_states is None:
+            raise VLLMValidationError(
+                "Data-parallel load_inplace requires runtime LoRA updating "
+                "on a single API server."
+            )
         adapter_id = request.lora_int_id
         identity = self._identity(request)
         async with self._lock:
             self._check_can_update()
             existing = self._adapters.get(adapter_id)
-            if existing == identity:
+            kept = False
+            if existing == identity and not request.load_inplace:
                 return True
             if existing is not None:
-                raise VLLMValidationError(
-                    f"Data-parallel LoRA adapter ID {adapter_id} is already in use."
-                )
-            if len(self._adapters) >= self._capacity:
+                if not request.load_inplace or existing[0] != request.lora_name:
+                    raise VLLMValidationError(
+                        f"Data-parallel LoRA adapter ID {adapter_id} is already in use."
+                    )
+                try:
+                    self._check_idle(adapter_id)
+                except VLLMValidationError:
+                    paused = await self._client.call_utility_all_async(
+                        "_is_keep_paused"
+                    )
+                    if not all(paused):
+                        raise
+                    kept = True
+            elif len(self._adapters) >= self._capacity:
                 raise VLLMValidationError(
                     "Data-parallel LoRA GPU slots are full "
                     f"(max_loras={self._capacity})."
@@ -122,7 +147,18 @@ class StaticDPLoRAManager(DPLoRAManager):
             try:
                 if not await self._client.add_lora_async(request):
                     raise RuntimeError("add_lora returned False")
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
+                if kept:
+                    # Kept requests have already passed ensure_loaded().
+                    self._client.shutdown()
+                if isinstance(e, asyncio.CancelledError):
+                    raise
+                # list_loras cannot distinguish weights under the same ID.
+                if existing is not None:
+                    raise VLLMServerError(
+                        f"Failed to replace LoRA adapter {adapter_id} on all DP ranks. "
+                        "Restart the engine."
+                    ) from e
                 ranks = await self._client.call_utility_all_async("list_loras")
                 if any(adapter_id in loras for loras in ranks):
                     raise
@@ -135,9 +171,6 @@ class StaticDPLoRAManager(DPLoRAManager):
             return True
 
     async def remove_lora(self, lora_id: int) -> bool:
-        return await asyncio.shield(self._remove_lora(lora_id))
-
-    async def _remove_lora(self, lora_id: int) -> bool:
         async with self._lock:
             self._check_can_update()
             if lora_id not in self._adapters:
@@ -161,10 +194,8 @@ class StaticDPLoRAManager(DPLoRAManager):
             return True
 
     def _check_idle(self, lora_id: int) -> None:
-        from vllm.v1.engine.core_client import DPLBAsyncMPClient
-
         states = self._request_states
-        if states is None or not isinstance(self._client, DPLBAsyncMPClient):
+        if states is None:
             raise VLLMValidationError(
                 "Data-parallel LoRA adapters cannot be unloaded. Restart the "
                 "engine to release adapter slots."
@@ -175,7 +206,7 @@ class StaticDPLoRAManager(DPLoRAManager):
         ):
             raise VLLMValidationError(f"LoRA adapter {lora_id} is in use. Retry later.")
         # abort() drops the local state before the engine confirms completion.
-        if any(rid not in states for rid in self._client.reqs_in_flight):
+        if any(rid not in states for rid in self._reqs_in_flight):
             raise RetryableRequestError("Waiting for request completion. Retry later.")
 
 
