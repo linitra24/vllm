@@ -608,9 +608,11 @@ To load, replace or unload adapters at runtime, use the Python frontend with `--
 
 Use [`POST /v1/load_lora_adapter`](#in-place-lora-reloading) with `load_inplace=true` to reload an idle adapter while other adapters or the base model serve requests. The first load requires a free slot. A replacement keeps the adapter's ID and works at full capacity, even when the path is unchanged. Make the same complete checkpoint available to all ranks and keep it unchanged until the load finishes.
 
-If the adapter has running or queued requests, the server rejects replacement with HTTP 400. To keep those requests, first wait for `pause_generation(mode="keep")` to complete on all ranks. Load the replacement, then explicitly call `resume_generation()` only after the load succeeds. If a replacement may have left different weights on different ranks, restart the engine. Kept requests cannot resume after such a failure.
+If the adapter has running or queued requests, replacement returns HTTP 400 unless all DP ranks have completed `pause_generation(mode="keep")`. The caller must serialize the pause, replacement, and resume. Wait for the pause to finish, load the weights, and call `resume_generation()` only after confirming success. Do not resume or wake the engine concurrently with the update. A client disconnect can leave the update running.
 
-A kept request can use different weights before and after the pause. Reloading does not rewrite its cache key or recompute its KV. Choose `clear_cache` when pausing according to your cache policy and set a new `lora_version` for subsequent requests when reusing a path.
+With `clear_cache=True` (the default), the pause clears the KV and prefix caches and preempts running requests for recomputation on resume. With `clear_cache=False`, they can continue with KV computed under the old weights. Kept requests retain their original cache keys and can span weight versions. When overwriting a path, supply a new `lora_version` so new requests carrying the old version are rejected.
+
+If a replacement fails after writes may have started, restart the engine before using that adapter or making further adapter changes. The base model and other adapters can keep serving if the affected adapter was idle. If it had kept requests, the engine shuts down to prevent them from resuming with inconsistent weights.
 
 `POST /v1/unload_lora_adapter` frees the slot on all ranks. If any request still uses the adapter, including queued or paused requests, the server returns HTTP 400 (`in use`). Retry after those requests finish. If the server is waiting for the engine to confirm a cancellation, both unloading and replacing an idle adapter can return HTTP 503. Retry shortly.
 

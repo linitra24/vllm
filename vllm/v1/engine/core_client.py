@@ -1855,10 +1855,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
     EngineCore. Load-balances between multiple engine processes."""
 
-    _scheduling_guard: Callable[[], contextlib.AbstractAsyncContextManager] | None = (
-        None
-    )
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1962,21 +1958,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     async def call_utility_async(self, method: str, *args) -> Any:
         # Only the result from the first engine is returned.
         return (await self.call_utility_all_async(method, *args))[0]
-
-    async def call_utility_all_async(self, method: str, *args) -> list[Any]:
-        # Changing pause mode can also restart execution of kept requests.
-        if self._scheduling_guard is not None and method in (
-            "pause_scheduler",
-            "pause_generation",
-            "resume_scheduler",
-            "sleep",
-            "wake_up",
-            "checkpoint_prepare",
-            "checkpoint_restore",
-        ):
-            async with self._scheduling_guard():
-                return await super().call_utility_all_async(method, *args)
-        return await super().call_utility_all_async(method, *args)
 
     async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
         # Engines move independently: failed if any failed, otherwise a state

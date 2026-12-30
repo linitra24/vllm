@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal
 
 from vllm import envs
@@ -54,27 +53,6 @@ class DPLoRAManager:
         pass
 
 
-class _UpdateGuard:
-    """Exclude scheduling changes while a replacement uses a completed pause."""
-
-    def __init__(self) -> None:
-        self.updates = asyncio.Lock()
-        self.scheduling = asyncio.Lock()
-        self.resume_blocked = False
-
-    @asynccontextmanager
-    async def scheduling_change(self) -> AsyncGenerator[None, None]:
-        # Wait for the writer, but allow idle updates during a long drain.
-        async with self.scheduling:
-            async with self.updates:
-                if self.resume_blocked:
-                    raise VLLMServerError(
-                        "Cannot resume after a failed LoRA replacement. "
-                        "Restart the engine."
-                    )
-            yield
-
-
 class StaticDPLoRAManager(DPLoRAManager):
     """Keep adapter slots identical and resident across DP ranks."""
 
@@ -88,19 +66,23 @@ class StaticDPLoRAManager(DPLoRAManager):
 
         super().__init__(client)
         self._capacity = capacity
-        self._adapters: dict[int, tuple[str, str, bool]] = {}
+        self._adapters: dict[int, tuple[str, str, bool, str | None]] = {}
         self._updating_id: int | None = None
-        self._guard = _UpdateGuard()
+        self._lock = asyncio.Lock()
         if isinstance(client, DPLBAsyncMPClient) and request_states is not None:
             self._request_states = request_states
             self._reqs_in_flight = client.reqs_in_flight
-            client._scheduling_guard = self._guard.scheduling_change
         else:
             self._request_states = None
 
     @staticmethod
-    def _identity(request: LoRARequest) -> tuple[str, str, bool]:
-        return request.lora_name, request.lora_path, request.is_3d_lora_weight
+    def _identity(request: LoRARequest) -> tuple[str, str, bool, str | None]:
+        return (
+            request.lora_name,
+            request.lora_path,
+            request.is_3d_lora_weight,
+            request.lora_version,
+        )
 
     def _check_can_update(self) -> None:
         # A leftover ID means the previous update may have left ranks out of sync.
@@ -125,7 +107,8 @@ class StaticDPLoRAManager(DPLoRAManager):
         # A request can outlive its registration while being tokenized.
         if self._request_states is not None:
             raise VLLMValidationError(f"LoRA adapter {adapter_id} is not available.")
-        await self.add_lora(request)
+        # Standalone generation can be cancelled during its implicit load.
+        await asyncio.shield(self.add_lora(request))
 
     async def add_lora(self, request: LoRARequest) -> bool:
         if request.load_inplace and self._request_states is None:
@@ -135,43 +118,41 @@ class StaticDPLoRAManager(DPLoRAManager):
             )
         adapter_id = request.lora_int_id
         identity = self._identity(request)
-        async with self._guard.updates:
+        async with self._lock:
             self._check_can_update()
             existing = self._adapters.get(adapter_id)
+            kept = False
+            if existing == identity and not request.load_inplace:
+                return True
             if existing is not None:
-                if not request.load_inplace and existing == identity:
-                    return True
                 if not request.load_inplace or existing[0] != request.lora_name:
                     raise VLLMValidationError(
                         f"Data-parallel LoRA adapter ID {adapter_id} is already in use."
                     )
                 try:
                     self._check_idle(adapter_id)
-                except (VLLMValidationError, RetryableRequestError):
-                    if self._guard.scheduling.locked() or not all(
-                        await self._client.call_utility_all_async("_is_keep_paused")
-                    ):
+                except VLLMValidationError:
+                    paused = await self._client.call_utility_all_async(
+                        "_is_keep_paused"
+                    )
+                    if not all(paused):
                         raise
+                    kept = True
             elif len(self._adapters) >= self._capacity:
                 raise VLLMValidationError(
                     "Data-parallel LoRA GPU slots are full "
                     f"(max_loras={self._capacity})."
                 )
             self._updating_id = adapter_id
-            # Kept requests have already passed ensure_loaded().
-            self._guard.resume_blocked = existing is not None
-            task = asyncio.create_task(self._client.add_lora_async(request))
-            cancelled = False
-            # Finish the update under the lock even if the caller disconnects.
-            while not task.done():
-                try:
-                    await asyncio.wait([task])
-                except asyncio.CancelledError:
-                    cancelled = True
             try:
-                if not task.result():
+                if not await self._client.add_lora_async(request):
                     raise RuntimeError("add_lora returned False")
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
+                if kept:
+                    # Kept requests have already passed ensure_loaded().
+                    self._client.shutdown()
+                if isinstance(e, asyncio.CancelledError):
+                    raise
                 # list_loras cannot distinguish weights under the same ID.
                 if existing is not None:
                     raise VLLMServerError(
@@ -187,16 +168,10 @@ class StaticDPLoRAManager(DPLoRAManager):
                 ) from e
             self._adapters[adapter_id] = identity
             self._updating_id = None
-            self._guard.resume_blocked = False
-            if cancelled:
-                raise asyncio.CancelledError
             return True
 
     async def remove_lora(self, lora_id: int) -> bool:
-        return await asyncio.shield(self._remove_lora(lora_id))
-
-    async def _remove_lora(self, lora_id: int) -> bool:
-        async with self._guard.updates:
+        async with self._lock:
             self._check_can_update()
             if lora_id not in self._adapters:
                 raise VLLMValidationError(f"LoRA adapter {lora_id} is not loaded.")

@@ -281,6 +281,11 @@ class OpenAIServingModels:
     async def unload_lora_adapter(
         self, request: UnloadLoRAAdapterRequest
     ) -> ErrorResponse | str:
+        return await self._run_lora_update(self._unload_lora_adapter(request))
+
+    async def _unload_lora_adapter(
+        self, request: UnloadLoRAAdapterRequest
+    ) -> ErrorResponse | str:
         lora_name = request.lora_name
 
         # Ensure atomicity based on the lora name
